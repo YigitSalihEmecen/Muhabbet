@@ -18,6 +18,8 @@ SR = 48_000
 OUT = os.path.join(os.path.dirname(__file__), "sounds")
 RNG = np.random.default_rng(7)
 PLATE = [1.0, 2.756, 5.404, 8.933, 13.344, 18.64]
+# Every ring, bed and tail is this much shorter than first voiced, so nothing lingers.
+SHORT = 0.58
 
 
 def t(dur):
@@ -46,7 +48,7 @@ def strike(f0, dur, decay, bright=1.0, detune=0.0015, partials=PLATE, gain=1.0):
         if f > SR * 0.45:
             break
         amp = gain * (bright ** k) / (1 + 0.6 * k)
-        d = decay / (1 + 0.9 * k)
+        d = decay * SHORT / (1 + 0.9 * k)
         env = np.exp(-tt / d) * (1 - np.exp(-tt / 0.0015))
         ph = RNG.uniform(0, 2 * np.pi)
         for ch, sgn in enumerate((-1, 1)):
@@ -64,7 +66,7 @@ def click(dur, f, q, decay, gain):
 def tone(freqs, dur, attack, decay, gain, shimmer=4.5):
     """A soft, warm tone: a few odd harmonics, slow vibrato, rounded envelope."""
     tt = t(dur)
-    env = (1 - np.exp(-tt / attack)) * np.exp(-tt / decay)
+    env = (1 - np.exp(-tt / attack)) * np.exp(-tt / (decay * SHORT))
     out = np.zeros((len(tt), 2))
     for i, f in enumerate(freqs):
         vib = 1 + 0.0025 * np.sin(2 * np.pi * shimmer * tt + i)
@@ -95,7 +97,7 @@ def room(x, mix=0.16):
     for ch in range(2):
         s = x[:, ch]
         acc = np.zeros_like(s)
-        for d, g in ((1557, 0.77), (1617, 0.76), (1491, 0.78), (1422, 0.79)):
+        for d, g in ((1557, 0.62), (1617, 0.61), (1491, 0.63), (1422, 0.64)):
             d += 23 * ch
             y = np.zeros(len(s) + d)
             for i in range(len(s)):
@@ -124,6 +126,7 @@ def place(dst, src, at):
 
 
 def render(name, dur, layers, verb=0.16):
+    dur *= SHORT + 0.08
     mix = np.zeros((int(dur * SR), 2))
     for at, sig in layers:
         place(mix, sig, at)
