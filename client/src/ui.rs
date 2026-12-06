@@ -124,21 +124,17 @@ pub fn button(key: &str, label: &str, t: Tone) -> El {
     b
 }
 
-/// A round key on the chrome bar, like a machined knob: a chrome rim raised out of the bar's own
-/// metal (same window-anchored surface, so its reflections flow with the bar as the window
-/// resizes) around a polished face. Active faces go gunmetal, leave runs red.
+/// A round key on the chrome bar, all metal: a dome pushed out of the bar's own window-anchored
+/// chrome (so its reflections slide with the bar as the window resizes), the icon engraved into
+/// it. Active keys go gunmetal, leave runs red.
 pub fn key_button(key: &str, label: &str, i: &'static Icon, on: bool, danger: bool) -> El {
     let ink = rgb(0x111111);
-    let (hi, lo, fg) = match (on, danger) {
-        (_, true) => (0xF08A7E, 0xB4362C, rgb(0xFFFFFF)),
-        (true, _) => (0x6A6E75, 0x17191C, rgb(0xFFFFFF)),
-        _ => (0xFFFFFF, 0xC9CDD2, ink),
+    let tint = match (on, danger) {
+        (_, true) => Some(0xC4483C),
+        (true, _) => Some(0x3A3D42),
+        _ => None,
     };
-    let face = el().size(32.0, 32.0).radius(16.0).center()
-        .radial_gradient([0.5, 0.28], 24.0, [(0.0, rgb(hi)), (1.0, rgb(lo))])
-        .border(1.0, ink.alpha(0.45))
-        .box_shadow(Shadow { x: 0.0, y: 1.5, blur: 2.5, spread: 0.0, color: rgb(0).alpha(0.4), inset: false })
-        .child(icon(i, 17.0).color(fg));
+    let metal = rune::effect(crate::fx::KEY).absolute(0.0, 0.0).w_full().h_full().radius(22.0);
     el().key(key)
         .role("button")
         .label(label)
@@ -154,8 +150,29 @@ pub fn key_button(key: &str, label: &str, i: &'static Icon, on: bool, danger: bo
         .press_scale(0.9)
         .press_motion(SNAP, POP)
         .motion(SNAP)
-        .child(rune::effect(crate::fx::KEY).absolute(0.0, 0.0).w_full().h_full().radius(22.0))
-        .child(face)
+        .child(match tint {
+            Some(t) => metal.effect_data(crate::fx::tint(t)),
+            None => metal,
+        })
+        .child(engraved(i, 19.0, tint.is_some()))
+}
+
+/// An icon cut into metal: a dark glyph with a bright lip under it on plain chrome, a white
+/// glyph with a dark lip above it on tinted metal.
+pub fn engraved(i: &'static Icon, size: f32, dark_metal: bool) -> El {
+    let (fg, lip, dy) = if dark_metal { (rgb(0xFFFFFF), rgb(0).alpha(0.6), -1.0) } else { (rgb(0x070809), rgb(0xFFFFFF).alpha(0.95), 1.0) };
+    let polish = if dark_metal { rgb(0).alpha(0.0) } else { rgb(0xFFFFFF).alpha(0.5) };
+    let glow = size * 1.6;
+    el().size(size, size)
+        .child(el().absolute(-(glow - size) / 2.0, -(glow - size) / 2.0).size(glow, glow).radial_gradient([0.5, 0.5], glow / 2.0, [(0.0, polish), (0.55, polish.alpha(polish.a * 0.5)), (1.0, polish.alpha(0.0))]))
+        .child(icon(i, size).color(lip).absolute(0.0, dy))
+        .child(icon(i, size).color(fg).absolute(0.0, 0.0))
+}
+
+/// Text cut into metal the same way as [`engraved`].
+pub fn engraved_text(t: &str, style: TextStyle, dark_metal: bool) -> El {
+    let (fg, lip, dy) = if dark_metal { (rgb(0xFFFFFF), rgb(0).alpha(0.6), -1.0) } else { (rgb(0x070809), rgb(0xFFFFFF).alpha(0.95), 1.0) };
+    el().child(text(t.to_owned()).font(style).color(lip).absolute(0.0, dy)).child(text(t.to_owned()).font(style).color(fg))
 }
 
 /// `#rrggbb` as `0xRRGGBB`, falling back to plain chrome.
@@ -239,4 +256,7 @@ pub mod ic {
     lucide!(CHAT, "message-square", r#"<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>"#);
     lucide!(CHEVRON, "chevron-down", r#"<path d="m6 9 6 6 6-6"/>"#);
     lucide!(CHECK, "check", r#"<path d="M20 6 9 17l-5-5"/>"#);
+    lucide!(EXPAND, "maximize-2", r#"<path d="M15 3h6v6"/><path d="m21 3-7 7"/><path d="m3 21 7-7"/><path d="M9 21H3v-6"/>"#);
+    lucide!(SHRINK, "minimize-2", r#"<path d="m14 10 7-7"/><path d="M20 10h-6V4"/><path d="m3 21 7-7"/><path d="M4 14h6v6"/>"#);
+    lucide!(PEN, "pen-line", r#"<path d="M12 20h9"/><path d="M16.376 3.622a1 1 0 0 1 3.002 3.002L7.368 18.635a2 2 0 0 1-.855.506l-2.872.838a.5.5 0 0 1-.62-.62l.838-2.872a2 2 0 0 1 .506-.854z"/>"#);
 }

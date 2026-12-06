@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["client"]
-exclude = ["server"]
+exclude = ["server", "vendor"]
 
 [profile.release]
 lto = "thin"
@@ -16,6 +16,7 @@ debug = 0
 opt-level = 2
 
 [patch.crates-io]
+webrtc-sys = { path = "vendor/webrtc-sys" }
 winit = { git = "https://github.com/anomalyco/rune", rev = "7619fbded72a0f3d456662fe2c94f49c06ad8715" }
 sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "7619fbded72a0f3d456662fe2c94f49c06ad8715" }
 parley_engine = { git = "https://github.com/anomalyco/rune", rev = "7619fbded72a0f3d456662fe2c94f49c06ad8715" }

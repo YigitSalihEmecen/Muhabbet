@@ -1,7 +1,10 @@
 mod api;
 mod call;
+mod denoise;
 mod capture;
 mod fx;
+mod ink;
+mod perf;
 mod player;
 mod retro;
 mod sfx;
@@ -39,10 +42,16 @@ pub struct Config {
     pub low: usize,
     #[serde(default = "full")]
     pub music_volume: f32,
+    #[serde(default = "yes")]
+    pub denoise: bool,
 }
 
 fn full() -> f32 {
     0.8
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Config {
@@ -57,7 +66,7 @@ fn config_path() -> PathBuf {
 
 impl Config {
     fn load() -> Config {
-        let mut c: Config = std::fs::read(config_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut c: Config = std::fs::read(config_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| serde_json::from_str(r#"{"server":""}"#).unwrap());
         if c.server.is_empty() {
             c.server = DEFAULT_SERVER.into();
         }
@@ -163,6 +172,15 @@ pub struct State {
     pub toast_seq: u64,
     pub shimmer_until: Option<Instant>,
     pub drop_hover: bool,
+    /// The video filling the window, if any.
+    pub full: Option<String>,
+    /// The shared screen being drawn on, if any.
+    pub pen: Option<String>,
+    pub ink: Vec<ink::Stroke>,
+    pub ink_seq: u32,
+    pub settings_tab: usize,
+    pub perf: Vec<perf::Sample>,
+    pub perf_running: bool,
     next_upload: u64,
 }
 
@@ -211,6 +229,13 @@ impl State {
             toast_seq: 0,
             shimmer_until: None,
             drop_hover: false,
+            full: None,
+            pen: None,
+            ink: vec![],
+            ink_seq: 0,
+            settings_tab: 0,
+            perf: vec![],
+            perf_running: false,
             next_upload: 0,
         }
     }
@@ -425,6 +450,26 @@ pub fn set_low(s: &mut State, i: usize) {
     }
 }
 
+pub fn open_settings(s: &mut State) {
+    s.modal = Modal::Settings;
+    if s.settings_tab == 1 {
+        perf::start(s);
+    }
+}
+
+pub fn settings_tab(s: &mut State, i: usize) {
+    s.settings_tab = i;
+    if i == 1 {
+        perf::start(s);
+    }
+}
+
+pub fn set_denoise(s: &mut State, i: usize) {
+    s.cfg.denoise = i == 1;
+    s.cfg.save();
+    denoise::set(s.cfg.denoise);
+}
+
 pub fn set_music_volume(s: &mut State, v: f32) {
     s.cfg.music_volume = v;
     s.cfg.save();
@@ -619,6 +664,7 @@ pub fn start_screen(s: &mut State) {
     let Some(src) = s.pick.and_then(|i| s.sources.as_ref().ok()?.get(i).cloned()) else { return };
     s.modal = Modal::None;
     s.cfg.save();
+    ink::overlay::set_region((!src.window).then_some(src.id), src.window.then_some(src.frame));
     call::send(call::Cmd::Screen(Some(call::ScreenOpts { src, height: RESOLUTIONS[s.cfg.res].1, fps: FRAMERATES[s.cfg.fps] })));
 }
 
@@ -661,6 +707,12 @@ fn on_call(s: &mut State, r: call::Report, tx: &mut Tx) {
             let was = s.call.channel.take().is_some();
             s.call = CallUi::default();
             s.stage = None;
+            s.pen = None;
+            s.ink.clear();
+            ink::overlay::set_region(None, None);
+            if s.full.take().is_some() {
+                tx.set_full_screen(false);
+            }
             if was {
                 s.ws_send(serde_json::json!({ "t": "voice_leave" }));
                 sfx::play(sfx::Sfx::Leave);
@@ -670,8 +722,13 @@ fn on_call(s: &mut State, r: call::Report, tx: &mut Tx) {
             }
         }
         Tiles(t) => {
-            if s.stage.as_ref().is_some_and(|k| !t.iter().any(|x| &x.key == k)) {
-                s.stage = None;
+            if s.full.as_ref().is_some_and(|k| !t.iter().any(|x| &x.key == k)) {
+                tx.set_full_screen(false);
+            }
+            for slot in [&mut s.stage, &mut s.full, &mut s.pen] {
+                if slot.as_ref().is_some_and(|k| !t.iter().any(|x| &x.key == k)) {
+                    *slot = None;
+                }
             }
             for tile in &t {
                 tile.surface.set_waker(waker_of(s));
@@ -683,6 +740,9 @@ fn on_call(s: &mut State, r: call::Report, tx: &mut Tx) {
         Screen(v) => {
             if v.is_some() != s.call.screen.is_some() {
                 sfx::play(if v.is_some() { sfx::Sfx::ScreenOn } else { sfx::Sfx::ScreenOff });
+            }
+            if v.is_none() {
+                ink::overlay::set_region(None, None);
             }
             s.call.screen = v;
             s.send_voice_state();
@@ -702,6 +762,7 @@ fn on_call(s: &mut State, r: call::Report, tx: &mut Tx) {
             s.mics = mics;
             s.speakers = speakers;
         }
+        Ink { from, data } => ink::received(s, &from, &data),
         Error(e) => {
             if s.call.joining.take().is_some() {
                 s.call.channel = None;
@@ -721,6 +782,7 @@ fn waker_of(_: &State) -> Waker {
 
 fn setup(s: &mut State, waker: Waker) {
     WAKER.with(|w| *w.borrow_mut() = Some(waker.clone()));
+    ink::HANDLE.with(|h| *h.borrow_mut() = Some(s.handle.clone()));
     s.images = Some(ImageCache::new(waker));
 }
 
@@ -732,6 +794,8 @@ fn main() {
         return;
     }
     rune::prewarm_gpu();
+    denoise::install();
+    denoise::set(Config::load().denoise);
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).try_init();
     let spec = AppSpec { min_size: Some((980.0, 640.0)), setup: Some(setup), ..AppSpec::new("Muhabbet", (1280.0, 820.0), || unreachable!(), views::view) };
     let app = App::new(spec)

@@ -117,8 +117,34 @@ fn login(s: &State) -> El {
 // ---------- main shell ----------
 
 fn shell(s: &State) -> El {
-    let split = row().key("split").w_full().h_full().gap(12.0).child(center(s)).children((!s.call.tiles.is_empty()).then(|| wall(s)));
-    el().key("shell").w_full().h_full().padding(12.0).child(split).child(bar(s)).transition(Transition::opacity())
+    if let Some(t) = s.full.as_ref().and_then(|k| s.call.tiles.iter().find(|t| &t.key == k)) {
+        return full(s, t);
+    }
+    let split = row().key("split").w_full().h(0.0).grow(1.0).min_h(0.0).gap(12.0).animate_layout()
+        .child(center(s))
+        .children((!s.call.tiles.is_empty()).then(|| wall(s)));
+    col().key("shell").w_full().h_full().padding(12.0).gap(12.0).child(split).child(bar(s)).transition(Transition::opacity())
+}
+
+/// One video filling the window (and the screen, in macOS full screen); Esc or the key leaves.
+fn full(s: &State, t: &crate::call::Tile) -> El {
+    let exit = |s: &mut State, tx: &mut Tx| {
+        s.full = None;
+        tx.set_full_screen(false);
+    };
+    el().key("full").w_full().h_full().fill(rgb(0x000000))
+        .native_surface(&t.surface, SurfaceFit::Fit)
+        .matched(format!("tile-{}", t.key))
+        .focusable(true)
+        .on_escape(exit)
+        .children(ink_layer(s, t))
+        .child(row().pin(None, Some(18.0), Some(18.0), None).gap(8.0)
+            .children(t.screen.then(|| tag(s.call.quality.get(&t.key).cloned().unwrap_or_else(|| "…".into()), false)))
+            .children(pen_button(s, t))
+            .child(tile_button(&format!("unfull-{}", t.key), "Exit full screen", &ic::SHRINK, false).on_press_tx(exit)))
+        .child(row().pin(Some(18.0), None, None, Some(18.0)).child(tag(if t.local { format!("{} (you)", t.name) } else { t.name.clone() }, true)))
+        .transition(Transition::opacity())
+        .motion(GLIDE)
 }
 
 fn icon_button(key: &str, label: &str, i: &'static rune::Icon) -> El {
@@ -136,7 +162,7 @@ fn center(s: &State) -> El {
         .child(spacer())
         .child(el().w(62.0));
     let list = s.messages.get(&s.current);
-    let mut feed = col().key("feed").w_full().max_w(940.0).px(28.0).pt(8.0).pb(BAR_ROOM).gap(2.0);
+    let mut feed = col().key("feed").w_full().max_w(940.0).px(28.0).pt(8.0).pb(20.0).gap(2.0);
     match list {
         None => feed = feed.child(text("Loading…").font(font(14.0, 500.0)).color(FAINT())),
         Some(v) if v.is_empty() => {
@@ -316,7 +342,7 @@ fn wall(s: &State) -> El {
         Some(t) => col().w_full().grow(1.0).min_h(0.0).gap(10.0)
             .child(vtile(s, t).grow(1.0))
             .children((tiles.len() > 1).then(|| row().key("filmstrip").w_full().h(96.0).gap(10.0)
-                .children(tiles.iter().filter(|o| o.key != t.key).map(|o| vtile(s, o).w(0.0).grow(1.0).max_w(170.0))))),
+                .animate_layout().children(tiles.iter().filter(|o| o.key != t.key).map(|o| vtile(s, o).w(0.0).grow(1.0).max_w(170.0))))),
         None => {
             let cols = match tiles.len() {
                 0..=2 => 1,
@@ -324,11 +350,11 @@ fn wall(s: &State) -> El {
                 _ => 3,
             };
             col().w_full().grow(1.0).min_h(0.0).gap(10.0).children(tiles.chunks(cols).enumerate().map(|(i, chunk)| {
-                row().key(format!("wall-row-{i}")).w_full().h(0.0).grow(1.0).gap(10.0).children(chunk.iter().map(|t| vtile(s, t).w(0.0).grow(1.0)))
+                row().key(format!("wall-row-{i}")).w_full().h(0.0).grow(1.0).gap(10.0).animate_layout().motion(GLIDE).children(chunk.iter().map(|t| vtile(s, t).w(0.0).grow(1.0)))
             }))
         }
     };
-    col().key("wall").w(0.0).grow(1.35).h_full().min_h(0.0).padding(10.0).pb(BAR_ROOM - 12.0).radius(20.0).fill(rgb(0x0B0B0B)).border(2.0, rgb(0x111111)).box_shadow(hard(4.0))
+    col().key("wall").w(0.0).grow(1.35).h_full().min_h(0.0).padding(10.0).radius(20.0).fill(rgb(0x0B0B0B)).border(2.0, rgb(0x111111)).box_shadow(hard(4.0))
         .child(body)
         .transition(Transition::offset(40.0, 0.0))
         .motion(GLIDE)
@@ -339,11 +365,64 @@ fn tag(text_: String, light: bool) -> El {
         .child(text(text_).font(mono(9.5, 650.0)).color(if light { rgb(0x111111) } else { rgb(0xF2F2F2) }))
 }
 
+fn tile_button(key: &str, label: &str, i: &'static rune::Icon, on: bool) -> El {
+    el().key(key).role("button").label(label).help(label).focusable(true).hit().size(30.0, 30.0).radius(15.0).center()
+        .fill(if on { rgb(0xF2F2F2) } else { rgb(0x0B0B0B).alpha(0.62) })
+        .border(1.0, rgb(0xFFFFFF).alpha(0.22))
+        .hover_brightness(1.2)
+        .press_scale(0.88)
+        .press_motion(SNAP, POP)
+        .motion(SNAP)
+        .child(icon(i, 14.0).color(if on { rgb(0x111111) } else { rgb(0xF2F2F2) }))
+}
+
+/// The pen for drawing over someone else's shared screen.
+fn pen_button(s: &State, t: &crate::call::Tile) -> Option<El> {
+    (t.screen && !t.local).then(|| {
+        let key = t.key.clone();
+        let on = s.pen.as_ref() == Some(&t.key);
+        tile_button(&format!("pen-{}", t.key), if on { "Stop drawing" } else { "Draw on their screen" }, &ic::PEN, on)
+            .on_press(move |s: &mut State| s.pen = if s.pen.as_ref() == Some(&key) { None } else { Some(key.clone()) })
+    })
+}
+
+/// Strokes over a shared screen, in the video's own picture (letterboxed like the video), plus
+/// the drawing pad while the pen is on.
+fn ink_layer(s: &State, t: &crate::call::Tile) -> Vec<El> {
+    if !t.screen {
+        return vec![];
+    }
+    let aspect = t.meter.aspect();
+    let mut out: Vec<El> = s.ink.iter().filter(|k| k.target == t.identity).map(|k| {
+        let (pts, color) = (k.pts.clone(), k.color);
+        rune::canvas_with(move |[w, h], _| {
+            let [x0, y0, cw, ch] = crate::ink::fit(w, h, aspect);
+            let mut p: Vec<[f32; 2]> = pts.iter().map(|&[x, y]| [x0 + x * cw, y0 + y * ch]).collect();
+            if p.len() == 1 {
+                p.push([p[0][0] + 0.1, p[0][1]]);
+            }
+            rune::Shape::new().stroke(p, 4.0, color)
+        })
+        .key(format!("ink-{}-{}", t.key, k.key))
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .transition(Transition::opacity())
+    }).collect();
+    if s.pen.as_ref() == Some(&t.key) {
+        let target = t.identity.clone();
+        out.push(el().key(format!("pad-{}", t.key)).absolute(0.0, 0.0).w_full().h_full().hit().cursor(rune::Cursor::Crosshair)
+            .on_drag(move |s: &mut State, d: &mut rune::Drag, _: &mut Tx| crate::ink::drag(s, &target, aspect, d)));
+    }
+    out
+}
+
 fn vtile(s: &State, t: &crate::call::Tile) -> El {
     let speaking = s.call.speaking.contains(&t.identity);
     let key = t.key.clone();
     let focused = s.stage.as_ref() == Some(&t.key);
-    let quality = s.call.quality.get(&t.key).cloned().unwrap_or_else(|| "…".into());
+    let quality = t.screen.then(|| s.call.quality.get(&t.key).cloned().unwrap_or_else(|| "…".into()));
+    let fk = t.key.clone();
     el().key(format!("tile-{}", t.key))
         .h_full()
         .min_h(0.0)
@@ -360,16 +439,21 @@ fn vtile(s: &State, t: &crate::call::Tile) -> El {
         .press_motion(SNAP, POP)
         .motion(GLIDE)
         .on_press(move |s: &mut State| s.stage = if s.stage.as_ref() == Some(&key) { None } else { Some(key.clone()) })
-        .child(tag(quality, false).key(format!("q-{}", t.key)).pin(None, Some(8.0), Some(8.0), None))
+        .children(ink_layer(s, t))
+        .children(quality.map(|q| tag(q, false).key(format!("q-{}", t.key)).pin(None, Some(8.0), Some(8.0), None)))
         .child(row().pin(Some(8.0), None, None, Some(8.0)).gap(6.0)
             .child(tag(if t.local { format!("{} (you)", t.name) } else { t.name.clone() }, true))
             .children(t.screen.then(|| tag("SCREEN".into(), false))))
+        .child(row().pin(None, None, Some(8.0), Some(8.0)).gap(6.0)
+            .children(pen_button(s, t))
+            .child(tile_button(&format!("full-{}", t.key), "Full screen", &ic::EXPAND, false).on_press_tx(move |s: &mut State, tx| {
+                s.full = Some(fk.clone());
+                tx.set_full_screen(true);
+            })))
         .transition(Transition::scale(0.92))
 }
 
-// ---------- floating bar ----------
-
-pub const BAR_ROOM: f32 = 120.0;
+// ---------- bar ----------
 
 fn face(s: &State, m: &VoiceMember) -> El {
     let speaking = !m.bot && s.call.speaking.contains(&format!("u{}", m.user_id));
@@ -434,15 +518,15 @@ fn bar(s: &State) -> El {
             row().key("join").role("button").label("Join voice").focusable(true).hit().h(44.0).px(16.0).gap(8.0).center_y().radius(22.0)
                 .border(1.0, ink.alpha(0.6)).box_shadow(Shadow { x: 0.0, y: 1.0, blur: 0.0, spread: 0.5, color: rgb(0xFFFFFF).alpha(0.55), inset: false })
                 .hover_brightness(1.08).press_scale(0.95).press_motion(SNAP, POP)
-                .child(rune::effect(crate::fx::KEY).effect_data(crate::fx::tint(0x3A3D42)).absolute(0.0, 0.0).w_full().h_full().radius(22.0))
-                .child(icon(&ic::VOLUME, 17.0).color(rgb(0xFFFFFF)))
-                .child(text(if joining { "Joining…" } else { "Join voice" }).font(font(14.0, 700.0)).color(rgb(0xFFFFFF)))
+                .child(rune::effect(crate::fx::KEY).absolute(0.0, 0.0).w_full().h_full().radius(22.0))
+                .child(engraved(&ic::VOLUME, 17.0, false))
+                .child(engraved_text(if joining { "Joining…" } else { "Join voice" }, font(14.0, 700.0), false))
                 .on_press_tx(move |s: &mut State, tx| crate::join(s, id, tx))
                 .transition(Transition::offset(-12.0, 0.0))
         }
         _ => el(),
     };
-    let strip = ui::chrome(row().key("bar").w_full().max_w(940.0).h(68.0).px(8.0).gap(10.0).center_y(), 34.0)
+    let strip = ui::chrome(row().key("bar").w_full().max_w(940.0).h(68.0).px(8.0).gap(10.0).center_y().animate_layout().motion(GLIDE), 34.0)
         .child(chrome_fill(34.0))
         .child(composer(s))
         .child(groove())
@@ -450,9 +534,9 @@ fn bar(s: &State) -> El {
         .children(members.iter().any(|m| m.bot && m.user_id != -s.me_id()).then(|| music_level(s)))
         .child(keys)
         .child(groove())
-        .child(key_button("k-settings", "Settings", &ic::GEAR, false, false).on_press(|s: &mut State| s.modal = Modal::Settings));
-    col().key("bar-wrap").pin(Some(40.0), None, Some(40.0), Some(34.0)).gap(10.0).items_center()
-        .child(row().w_full().max_w(940.0).gap(10.0).children(chips(s)).child(spacer()))
+        .child(key_button("k-settings", "Settings", &ic::GEAR, false, false).on_press(crate::open_settings));
+    col().key("bar-wrap").w_full().px(28.0).pb(10.0).gap(10.0).items_center()
+        .children(chips(s).map(|c| row().key("chips-row").w_full().max_w(940.0).gap(10.0).child(c).child(spacer()).transition(Transition::offset(0.0, 8.0))))
         .child(strip)
 }
 
@@ -528,8 +612,14 @@ fn dropdown(s: &State, key: &'static str, label: &str, i: &'static rune::Icon, i
 }
 
 fn settings(s: &State) -> El {
-    sheet("settings", "Settings", "How you look, and what you talk into and listen through.", 440.0)
-        .child(col().key("settings-body").w_full().gap(18.0)
+    let body = if s.settings_tab == 1 { performance(s) } else { general(s) };
+    sheet("settings", "Settings", "How you look, what you talk into and listen through, and what the app is using.", 460.0)
+        .child(segmented("settings-tab", ["General".to_owned(), "Performance".to_owned()], s.settings_tab, crate::settings_tab))
+        .child(col().key("settings-scroll").w_full().max_h(470.0).scroll(ScrollSpec { stick_bottom: false }).child(body))
+}
+
+fn general(s: &State) -> El {
+    col().key("settings-body").w_full().gap(18.0)
             .child(col().gap(8.0).child(label_caps("Appearance")).child(segmented("theme", ["Light".to_owned(), "Dark".to_owned()], s.cfg.dark as usize, |s, i| {
                 s.cfg.dark = i == 1;
                 crate::ui::set_dark(s.cfg.dark);
@@ -540,6 +630,9 @@ fn settings(s: &State) -> El {
             .child(col().gap(8.0).child(label_caps("Low data mode"))
                 .child(segmented("low", ["Off".to_owned(), "Dither".to_owned(), "Diffuse".to_owned(), "Handheld".to_owned()], s.cfg.low, crate::set_low))
                 .child(text("Your camera goes out as a tiny 160×90 gray picture, a few dozen kbit/s, and everyone sees it as retro pixels.").font(font(12.5, 450.0)).color(MUTED()).wrap().w_full()))
+            .child(col().gap(8.0).child(label_caps("Noise suppression"))
+                .child(segmented("denoise", ["Off".to_owned(), "On".to_owned()], s.cfg.denoise as usize, crate::set_denoise))
+                .child(text("Cleans fans, hum and keyboard noise out of your mic on this Mac before it's sent. Your voice stays untouched.").font(font(12.5, 450.0)).color(MUTED()).wrap().w_full()))
             .child(dropdown(s, "mic", "Microphone", &ic::MIC, &s.mics, s.cfg.mic.as_ref(), |s, id| {
                 s.cfg.mic = Some(id.clone());
                 s.cfg.save();
@@ -553,7 +646,56 @@ fn settings(s: &State) -> El {
             .child(row().w_full().pt(4.0).child(spacer()).child(button("logout", "Sign out", Tone::Paper).h(36.0).on_press_tx(|s: &mut State, tx| {
                 s.modal = Modal::None;
                 crate::logout(s, tx);
-            }))))
+            })))
+}
+
+/// A live figure with a sparkline of its last minute.
+fn stat(key: &str, label: &str, value: String, sub: Option<String>, history: Vec<f32>) -> El {
+    let max = history.iter().cloned().fold(0.0f32, f32::max).max(1e-6);
+    let n = history.len();
+    let line = INK();
+    col().key(key).w(0.0).grow(1.0).min_w(180.0).padding(12.0).gap(4.0).radius(12.0).fill(IVORY()).border(2.0, INK()).box_shadow(hard(2.0))
+        .child(label_caps(label))
+        .child(text(value).font(font(20.0, 650.0)).color(INK()))
+        .child(text(sub.unwrap_or_default()).font(mono(10.0, 500.0)).color(MUTED()).truncate())
+        .child(rune::canvas_with(move |[w, h], _| {
+            if n < 2 {
+                return rune::Shape::new();
+            }
+            let pts: Vec<[f32; 2]> = history.iter().enumerate().map(|(i, v)| [i as f32 / (crate::perf::HISTORY - 1) as f32 * w, h - v / max * (h - 2.0) - 1.0]).collect();
+            rune::Shape::new().stroke(pts, 1.5, line)
+        }).w_full().h(30.0))
+}
+
+fn performance(s: &State) -> El {
+    let p = &s.perf;
+    let Some(now) = p.last() else {
+        return col().key("perf").w_full().py(40.0).center().child(text("Measuring…").font(font(14.0, 500.0)).color(FAINT()));
+    };
+    let mb = |b: u64| format!("{:.0} MB", b as f64 / 1048576.0);
+    let hist = |f: fn(&crate::perf::Sample) -> f32| p.iter().map(f).collect::<Vec<f32>>();
+    let peak = p.iter().map(|x| x.ram).max().unwrap_or(0);
+    let mut cards = vec![
+        stat("perf-ram", "Memory", mb(now.ram), Some(format!("peak this minute {}", mb(peak))), hist(|x| x.ram as f32)),
+        stat("perf-cpu", "CPU", format!("{:.0}%", now.cpu), Some("of one core".into()), hist(|x| x.cpu)),
+        stat("perf-gpu", "GPU (whole Mac)", now.gpu.map_or("—".into(), |g| format!("{g:.0}%")), now.gpu_mem.map(|m| format!("{} in use", mb(m))), hist(|x| x.gpu.unwrap_or(0.0))),
+    ];
+    match &now.net {
+        Some(n) => {
+            cards.push(stat("perf-up", "Upload", format!("{:.0} kbit/s", now.up_kbps), Some(format!("{} sent", mb(n.sent))), hist(|x| x.up_kbps)));
+            cards.push(stat("perf-down", "Download", format!("{:.0} kbit/s", now.down_kbps), Some(format!("{} received", mb(n.received))), hist(|x| x.down_kbps)));
+            cards.push(stat("perf-lat", "Latency", n.rtt_ms.map_or("—".into(), |r| format!("{r:.0} ms")), Some(n.audio_buffer_ms.map_or("round trip".into(), |b| format!("round trip · audio buffer {b:.0} ms"))),
+                hist(|x| x.net.as_ref().and_then(|n| n.rtt_ms).unwrap_or(0.0) as f32)));
+        }
+        None => cards.push(stat("perf-net", "Network", "—".into(), Some("join a call to see it".into()), vec![])),
+    }
+    let videos = s.call.tiles.iter().map(|t| format!("{}{}: {}", t.name, if t.screen { " screen" } else { "" }, s.call.quality.get(&t.key).cloned().unwrap_or_default())).collect::<Vec<_>>();
+    col().key("perf").w_full().gap(12.0)
+        .child(row().w_full().gap(10.0).flex_wrap().children(cards))
+        .children((!videos.is_empty()).then(|| col().gap(4.0).child(label_caps("Videos")).children(videos.into_iter().map(|v| text(v).font(mono(11.0, 500.0)).color(INK())))))
+        .child(row().w_full().pt(4.0).gap(10.0).center_y()
+            .child(text("Sampled once a second, only while this tab is open.").font(font(12.0, 450.0)).color(MUTED()).grow(1.0).shrink().wrap())
+            .child(button("mem-report", "Save memory report", Tone::Paper).h(36.0).on_press(crate::perf::save_report)))
 }
 
 pub const TINTS: [(&str, &str); 8] = [

@@ -18,6 +18,8 @@ pub struct Source {
     pub app: String,
     /// Pixel size at native resolution.
     pub size: (u32, u32),
+    /// Where a window sits, in global points from the top-left (x, y, w, h).
+    pub frame: [f64; 4],
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -96,6 +98,7 @@ pub fn sources() -> Result<Vec<Source>, String> {
             title: if i == 0 { "Main display".into() } else { format!("Display {}", i + 1) },
             app: String::new(),
             size: (d.width() as u32 * 2, d.height() as u32 * 2),
+            frame: [0.0; 4],
         })
         .collect();
     let me = std::process::id() as i32;
@@ -115,6 +118,7 @@ pub fn sources() -> Result<Vec<Source>, String> {
             title,
             app: app.map(|a| a.application_name()).unwrap_or_default(),
             size: (f.size.width as u32 * 2, f.size.height as u32 * 2),
+            frame: [f.origin.x, f.origin.y, f.size.width, f.size.height],
         });
     }
     Ok(out)

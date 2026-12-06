@@ -48,6 +48,25 @@ pub enum Cmd {
     Mic(String),
     Speaker(String),
     Devices,
+    /// A drawing packet (see `ink.rs`) for everyone in the call.
+    Ink(Vec<u8>),
+    Stats(tokio::sync::oneshot::Sender<Option<Net>>),
+}
+
+/// Totals since the call began, as WebRTC counts them.
+#[derive(Clone, Default)]
+pub struct Net {
+    pub sent: u64,
+    pub received: u64,
+    pub rtt_ms: Option<f64>,
+    pub audio_buffer_ms: Option<f64>,
+}
+
+/// The call's network numbers right now, or None outside a call.
+pub async fn stats() -> Option<Net> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    send(Cmd::Stats(tx));
+    rx.await.ok().flatten()
 }
 
 #[derive(Clone)]
@@ -73,6 +92,13 @@ impl Meter {
     fn tick(&self, w: u32, h: u32) {
         self.frames.fetch_add(1, Relaxed);
         self.size.store((w as u64) << 32 | h as u64, Relaxed);
+    }
+
+    /// Width over height of the last frame, once one arrived.
+    pub fn aspect(&self) -> Option<f32> {
+        let s = self.size.load(Relaxed);
+        let (w, h) = ((s >> 32) as u32, s as u32);
+        (h > 0).then(|| w as f32 / h as f32)
     }
 
     fn label(&self, low: Option<Retro>) -> String {
@@ -102,6 +128,7 @@ pub enum Report {
     Music(Option<String>),
     Camera(bool),
     Devices { mics: Vec<(String, String)>, speakers: Vec<(String, String)> },
+    Ink { from: String, data: Arc<Vec<u8>> },
     Error(String),
 }
 
@@ -240,14 +267,25 @@ async fn handle(cmd: Cmd, live: &mut Option<Live>, events: &mut Option<mpsc::Unb
             if let Some(id) = speaker {
                 let _ = audio.set_playout_device(&PlayoutDeviceId::from_unchecked_guid(&id));
             }
-            let _ = audio.configure_audio_processing(AudioProcessingOptions::default());
+            // RNNoise (denoise.rs) cleans the mic before this; WebRTC's own suppressor would stack on it.
+            let _ = audio.configure_audio_processing(AudioProcessingOptions { noise_suppression: false, ..Default::default() });
             let mut opts = RoomOptions::default();
             opts.auto_subscribe = true;
             opts.adaptive_stream = false;
             opts.dynacast = true;
             let (room, rx) = Room::connect(&url, &token, opts).await.map_err(|e| format!("Couldn't join the call: {e}"))?;
             let track = LocalAudioTrack::create_audio_track("mic", audio.rtc_source());
-            let pub_opts = TrackPublishOptions { source: TrackSource::Microphone, dtx: true, red: true, ..Default::default() };
+            // Opus at 32 kbit/s is transparent for speech; DTX sends next to nothing in silence and
+            // RED rides out packet loss without retransmission delay. Sharing a stream id with the
+            // camera lets receivers lip-sync the two.
+            let pub_opts = TrackPublishOptions {
+                source: TrackSource::Microphone,
+                dtx: true,
+                red: true,
+                audio_encoding: Some(AudioEncoding { max_bitrate: 32_000 }),
+                stream: AV_STREAM.into(),
+                ..Default::default()
+            };
             let mic = room.local_participant().publish_track(LocalTrack::Audio(track), pub_opts).await.ok();
             let l = Live {
                 channel,
@@ -357,16 +395,19 @@ async fn handle(cmd: Cmd, live: &mut Option<Live>, events: &mut Option<mpsc::Unb
                         degradation_preference: Some(DegradationPreference::MaintainResolution),
                         ..Default::default()
                     },
+                    // HEVC in the media engine: still backgrounds cost almost nothing between
+                    // frames, so 720p30 looks clean well under a megabit.
                     None => TrackPublishOptions {
                         source: TrackSource::Camera,
-                        video_codec: VideoCodec::H264,
+                        video_codec: VideoCodec::H265,
                         video_encoder: VideoEncoderBackend::Hardware,
                         simulcast: false,
-                        video_encoding: Some(VideoEncoding { max_bitrate: 1_700_000, max_framerate: 30.0 }),
+                        video_encoding: Some(VideoEncoding { max_bitrate: 950_000, max_framerate: 30.0 }),
+                        stream: AV_STREAM.into(),
                         ..Default::default()
                     },
                 };
-                let publ = l.room.local_participant().publish_track(LocalTrack::Video(track), opts).await.map_err(|e| e.to_string())?;
+                let publ = publish_video(&l.room, track, opts).await?;
                 l.camera = Some((cam, publ));
                 let name = l.room.local_participant().name().to_string();
                 l.local.push(Tile { key: "local:camera".into(), identity: l.room.local_participant().identity().to_string(), name, screen: false, local: true, surface: preview, meter, low });
@@ -395,24 +436,37 @@ async fn handle(cmd: Cmd, live: &mut Option<Live>, events: &mut Option<mpsc::Unb
             let t0 = Instant::now();
             let (stream, size) = capture::screen(&o.src, h, fps, Arc::new(move |pb, _| feed(&src, Some(&pv), &m, pb, t0)))?;
             let px = size.0 as f64 * size.1 as f64;
-            let bitrate = (px * fps as f64 * 0.075).clamp(1_500_000.0, 16_000_000.0) as u64;
+            let bitrate = (px * fps as f64 * 0.05).clamp(1_000_000.0, 12_000_000.0) as u64;
             let track = LocalVideoTrack::create_video_track("screen", RtcVideoSource::Native(source));
             let publish = TrackPublishOptions {
                 source: TrackSource::Screenshare,
-                video_codec: VideoCodec::H264,
+                video_codec: VideoCodec::H265,
                 video_encoder: VideoEncoderBackend::Hardware,
                 simulcast: false,
                 video_encoding: Some(VideoEncoding { max_bitrate: bitrate, max_framerate: fps as f64 }),
                 degradation_preference: Some(if fps >= 50 { DegradationPreference::Balanced } else { DegradationPreference::MaintainResolution }),
                 ..Default::default()
             };
-            let publ = l.room.local_participant().publish_track(LocalTrack::Video(track), publish).await.map_err(|e| e.to_string())?;
+            let publ = publish_video(&l.room, track, publish).await?;
             l.screen = Some((stream, publ));
             let name = l.room.local_participant().name().to_string();
             l.local.push(Tile { key: "local:screen".into(), identity: l.room.local_participant().identity().to_string(), name, screen: true, local: true, surface: preview, meter, low: None });
             let label = format!("{} · {}p · {} fps", o.src.title, size.1, fps);
             report(Report::Screen(Some(label)));
             report(Report::Tiles(l.tiles()));
+        }
+        Cmd::Ink(payload) => {
+            if let Some(l) = live.as_ref() {
+                let packet = DataPacket { payload, topic: Some("ink".into()), reliable: true, ..Default::default() };
+                let _ = l.room.local_participant().publish_data(packet).await;
+            }
+        }
+        Cmd::Stats(reply) => {
+            let net = match live.as_ref() {
+                Some(l) => l.room.get_stats().await.ok().map(|st| net_of(st.publisher_stats.iter().chain(&st.subscriber_stats))),
+                None => None,
+            };
+            let _ = reply.send(net);
         }
         Cmd::Music(opts) => {
             let Some(l) = live.as_mut() else { return Ok(()) };
@@ -434,7 +488,7 @@ async fn handle(cmd: Cmd, live: &mut Option<Live>, events: &mut Option<mpsc::Unb
                 source: TrackSource::ScreenshareAudio,
                 dtx: false,
                 red: false,
-                audio_encoding: Some(AudioEncoding { max_bitrate: 192_000 }),
+                audio_encoding: Some(AudioEncoding { max_bitrate: 128_000 }),
                 ..Default::default()
             };
             bot.local_participant().publish_track(LocalTrack::Audio(track), opts).await.map_err(|e| e.to_string())?;
@@ -466,6 +520,48 @@ async fn handle(cmd: Cmd, live: &mut Option<Live>, events: &mut Option<mpsc::Unb
         }
     }
     Ok(())
+}
+
+const AV_STREAM: &str = "av";
+
+/// Publishes in HEVC where the room takes it, else falls back to hardware H.264.
+async fn publish_video(room: &Room, track: LocalVideoTrack, opts: TrackPublishOptions) -> Result<LocalTrackPublication, String> {
+    match room.local_participant().publish_track(LocalTrack::Video(track.clone()), opts.clone()).await {
+        Ok(p) => Ok(p),
+        Err(e) if opts.video_codec == VideoCodec::H265 => {
+            log::warn!("HEVC publish failed ({e}), using H.264");
+            let bits = opts.video_encoding.as_ref().map(|v| VideoEncoding { max_bitrate: v.max_bitrate * 3 / 2, max_framerate: v.max_framerate });
+            let opts = TrackPublishOptions { video_codec: VideoCodec::H264, video_encoding: bits, ..opts };
+            room.local_participant().publish_track(LocalTrack::Video(track), opts).await.map_err(|e| e.to_string())
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn net_of<'a>(stats: impl Iterator<Item = &'a livekit::webrtc::stats::RtcStats>) -> Net {
+    use livekit::webrtc::stats::RtcStats as S;
+    let mut n = Net::default();
+    let (mut delay, mut emitted) = (0.0, 0u64);
+    for st in stats {
+        match st {
+            S::Transport(t) => {
+                n.sent += t.transport.bytes_sent;
+                n.received += t.transport.bytes_received;
+            }
+            S::CandidatePair(c) if c.candidate_pair.nominated && c.candidate_pair.current_round_trip_time > 0.0 => {
+                n.rtt_ms = Some(c.candidate_pair.current_round_trip_time * 1000.0);
+            }
+            S::InboundRtp(i) if i.stream.kind == "audio" => {
+                delay += i.inbound.jitter_buffer_delay;
+                emitted += i.inbound.jitter_buffer_emitted_count;
+            }
+            _ => {}
+        }
+    }
+    if emitted > 0 {
+        n.audio_buffer_ms = Some(delay / emitted as f64 * 1000.0);
+    }
+    n
 }
 
 #[link(name = "CoreVideo", kind = "framework")]
@@ -615,6 +711,9 @@ fn on_event(ev: RoomEvent, l: &mut Live, report: &ReportFn) {
         }
         RoomEvent::ActiveSpeakersChanged { speakers } => {
             report(Report::Speaking(speakers.iter().map(|p| p.identity().to_string()).collect()));
+        }
+        RoomEvent::DataReceived { payload, topic, participant: Some(p), .. } if topic.as_deref() == Some("ink") => {
+            report(Report::Ink { from: p.identity().to_string(), data: payload });
         }
         RoomEvent::Reconnecting => report(Report::Error("Reconnecting…".into())),
         _ => {}

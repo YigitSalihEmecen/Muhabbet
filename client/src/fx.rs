@@ -23,7 +23,7 @@ pub fn tint(hex: u32) -> [f32; 4] {
 fn metal(mark: u32, data: [f32; 4], radius: f32) -> LiquidMetalParams {
     let base = LiquidMetalParams { flow: 0.35, ..LiquidMetalParams::chrome() };
     let mut p = match mark {
-        KEY => LiquidMetalParams { bevel: radius * 0.7, dome: 0.8, contrast: 1.05, ..base },
+        KEY => LiquidMetalParams { bevel: radius * 0.85, dome: 0.6, contrast: 0.95, ..base },
         BALL => LiquidMetalParams { bevel: radius, dome: 1.0, flow: 0.2, scale: 60.0, contrast: 1.1, anchor: FillAnchor::Element, ..base },
         _ => base,
     };
