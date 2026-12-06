@@ -120,6 +120,13 @@ fn even(v: f32) -> u32 {
 }
 
 /// Captures `src` scaled to fit `max_h` lines (0 = native) at up to `fps`, as NV12.
+/// The capture size for `src` scaled down to at most `max_h` rows (0 = native).
+pub fn scaled(src: &Source, max_h: u32) -> (u32, u32) {
+    let (nw, nh) = (src.size.0 as f32, src.size.1 as f32);
+    let k = if max_h == 0 || max_h as f32 >= nh { 1.0 } else { max_h as f32 / nh };
+    (even(nw * k), even(nh * k))
+}
+
 pub fn screen(src: &Source, max_h: u32, fps: u32, on: FrameFn) -> Result<(Stream, (u32, u32)), String> {
     let c = content()?;
     let filter = if src.window {
@@ -133,9 +140,7 @@ pub fn screen(src: &Source, max_h: u32, fps: u32, on: FrameFn) -> Result<(Stream
         SCContentFilter::create().with_display(&d).with_excluding_applications(&mine, &[]).build()
     }
     .map_err(|e| format!("{e:?}"))?;
-    let (nw, nh) = (src.size.0 as f32, src.size.1 as f32);
-    let k = if max_h == 0 || max_h as f32 >= nh { 1.0 } else { max_h as f32 / nh };
-    let size = (even(nw * k), even(nh * k));
+    let size = scaled(src, max_h);
     let config = SCStreamConfiguration::new()
         .with_width(size.0)
         .with_height(size.1)

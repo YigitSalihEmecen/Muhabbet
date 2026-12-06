@@ -281,16 +281,20 @@ async fn handle(cmd: Cmd, live: &mut Option<Live>, events: &mut Option<mpsc::Unb
             if let Some((stream, publ)) = l.screen.take() {
                 drop(stream);
                 let _ = l.room.local_participant().unpublish_track(&publ.sid()).await;
+                l.local.retain(|t| t.key != "local:screen");
             }
             let Some(o) = opts else {
                 report(Report::Screen(None));
+                report(Report::Tiles(l.tiles()));
                 return Ok(());
             };
             let (h, fps) = (o.height, o.fps);
-            let source = NativeVideoSource::new(VideoResolution { width: 1920, height: 1080, ..Default::default() }, true);
-            let src = source.clone();
+            let (w0, h0) = capture::scaled(&o.src, h);
+            let source = NativeVideoSource::new(VideoResolution { width: w0, height: h0 }, true);
+            let preview = NativeSurface::new();
+            let (src, pv) = (source.clone(), preview.clone());
             let t0 = Instant::now();
-            let (stream, size) = capture::screen(&o.src, h, fps, Arc::new(move |pb, _| feed(&src, None, pb, t0)))?;
+            let (stream, size) = capture::screen(&o.src, h, fps, Arc::new(move |pb, _| feed(&src, Some(&pv), pb, t0)))?;
             let px = size.0 as f64 * size.1 as f64;
             let bitrate = (px * fps as f64 * 0.075).clamp(1_500_000.0, 16_000_000.0) as u64;
             let track = LocalVideoTrack::create_video_track("screen", RtcVideoSource::Native(source));
@@ -305,8 +309,11 @@ async fn handle(cmd: Cmd, live: &mut Option<Live>, events: &mut Option<mpsc::Unb
             };
             let publ = l.room.local_participant().publish_track(LocalTrack::Video(track), publish).await.map_err(|e| e.to_string())?;
             l.screen = Some((stream, publ));
+            let name = l.room.local_participant().name().to_string();
+            l.local.push(Tile { key: "local:screen".into(), identity: l.room.local_participant().identity().to_string(), name, screen: true, local: true, surface: preview });
             let label = format!("{} · {}p · {} fps", o.src.title, size.1, fps);
             report(Report::Screen(Some(label)));
+            report(Report::Tiles(l.tiles()));
         }
         Cmd::Music(opts) => {
             let Some(l) = live.as_mut() else { return Ok(()) };
