@@ -206,9 +206,13 @@ fn color(name: &str) -> String {
     format!("#{:02x}{:02x}{:02x}", f(r), f(g), f(b))
 }
 
-fn mk_user(id: i64, name: String) -> User {
-    let color = color(&name);
+fn mk_user(id: i64, name: String, tint: Option<String>) -> User {
+    let color = tint.unwrap_or_else(|| color(&name));
     User { id, name, color }
+}
+
+fn valid_color(c: &str) -> bool {
+    c.len() == 7 && c.starts_with('#') && c[1..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn bearer(h: &HeaderMap) -> Option<&str> {
@@ -220,9 +224,9 @@ impl App {
         self.db
             .lock()
             .query_row(
-                "select u.id, u.name from sessions s join users u on u.id = s.user_id where s.token = ?1",
+                "select u.id, u.name, u.color from sessions s join users u on u.id = s.user_id where s.token = ?1",
                 [tok],
-                |r| Ok(mk_user(r.get(0)?, r.get(1)?)),
+                |r| Ok(mk_user(r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .ok()
     }
@@ -264,6 +268,9 @@ fn init_db(db: &Connection) -> rusqlite::Result<Vec<Channel>> {
         "delete from channels where id not in (select min(id) from channels group by kind);
          update channels set name = case kind when 'text' then 'chat' else 'voice' end;",
     )?;
+    if db.prepare("select color from users limit 0").is_err() {
+        db.execute_batch("alter table users add column color text")?;
+    }
     let mut st = db.prepare("select id, name, kind from channels order by id")?;
     let v = st.query_map([], |r| Ok(Channel { id: r.get(0)?, name: r.get(1)?, kind: r.get(2)? }))?.collect();
     v
@@ -283,7 +290,7 @@ fn query_messages(db: &Connection, sql: &str, p: impl rusqlite::Params) -> Res<V
                 channel_id: r.get(1)?,
                 text: r.get(2)?,
                 created_at: r.get(3)?,
-                author: mk_user(r.get(4)?, r.get(5)?),
+                author: mk_user(r.get(4)?, r.get(5)?, r.get(6)?),
                 attachments: vec![],
             })
         })?
@@ -299,7 +306,7 @@ fn query_messages(db: &Connection, sql: &str, p: impl rusqlite::Params) -> Res<V
     Ok(out)
 }
 
-const MSG_SQL: &str = "select m.id, m.channel_id, m.text, m.created_at, u.id, u.name from messages m join users u on u.id = m.user_id";
+const MSG_SQL: &str = "select m.id, m.channel_id, m.text, m.created_at, u.id, u.name, u.color from messages m join users u on u.id = m.user_id";
 
 #[derive(Deserialize)]
 struct Reg {
@@ -341,7 +348,7 @@ async fn register(State(a): State<Arc<App>>, Json(r): Json<Reg>) -> Res<Json<Val
         db.last_insert_rowid()
     };
     let token = a.new_session(id)?;
-    Ok(Json(json!({"token": token, "user": mk_user(id, r.username)})))
+    Ok(Json(json!({"token": token, "user": mk_user(id, r.username, None)})))
 }
 
 #[derive(Deserialize)]
@@ -352,14 +359,14 @@ struct Login {
 
 async fn login(State(a): State<Arc<App>>, Json(r): Json<Login>) -> Res<Json<Value>> {
     let bad = || ApiErr::unauth_msg("wrong username or password");
-    let row: Option<(i64, String, String)> = a
+    let row: Option<(i64, String, String, Option<String>)> = a
         .db
         .lock()
-        .query_row("select id, name, pw from users where name_lc = ?1", [r.username.to_lowercase()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        .query_row("select id, name, pw, color from users where name_lc = ?1", [r.username.to_lowercase()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })
         .ok();
-    let (id, name, hash) = row.ok_or_else(bad)?;
+    let (id, name, hash, tint) = row.ok_or_else(bad)?;
     let pw = r.password;
     let ok = tokio::task::spawn_blocking(move || {
         PasswordHash::new(&hash).map(|h| Argon2::default().verify_password(pw.as_bytes(), &h).is_ok()).unwrap_or(false)
@@ -370,7 +377,7 @@ async fn login(State(a): State<Arc<App>>, Json(r): Json<Login>) -> Res<Json<Valu
         return Err(bad());
     }
     let token = a.new_session(id)?;
-    Ok(Json(json!({"token": token, "user": mk_user(id, name)})))
+    Ok(Json(json!({"token": token, "user": mk_user(id, name, tint)})))
 }
 
 impl ApiErr {
@@ -381,6 +388,30 @@ impl ApiErr {
 
 async fn me(Auth(u): Auth) -> Json<User> {
     Json(u)
+}
+
+#[derive(Deserialize)]
+struct Tint {
+    color: String,
+}
+
+async fn set_color(State(a): State<Arc<App>>, Auth(mut u): Auth, Json(t): Json<Tint>) -> Res<Json<User>> {
+    let c = t.color.to_lowercase();
+    if !valid_color(&c) {
+        return Err(ApiErr::new(StatusCode::BAD_REQUEST, "color must look like #rrggbb"));
+    }
+    a.db.lock().execute("update users set color = ?1 where id = ?2", params![c, u.id])?;
+    u.color = c;
+    let mut h = a.hub.lock();
+    let mut chans = vec![];
+    for s in h.socks.values_mut().filter(|s| s.user.id == u.id) {
+        s.user.color = u.color.clone();
+        chans.extend(s.voice.as_ref().map(|v| v.ch));
+    }
+    h.bcast(&json!({"t": "user", "user": u}));
+    h.bcast_online();
+    h.bcast_voice(&chans);
+    Ok(Json(u))
 }
 
 async fn list_channels(State(a): State<Arc<App>>, _: Auth) -> Json<Vec<Channel>> {
@@ -683,6 +714,7 @@ async fn main() {
         .route("/api/register", post(register))
         .route("/api/login", post(login))
         .route("/api/me", get(me))
+        .route("/api/me/color", post(set_color))
         .route("/api/channels", get(list_channels))
         .route("/api/channels/{id}/messages", get(list_messages).post(post_message))
         .route("/api/files", upload_route)
@@ -698,6 +730,14 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn color_validation() {
+        assert!(super::valid_color("#1a2B3c"));
+        for bad in ["1a2b3c", "#1a2b3", "#1a2b3g", "#1a2b3c0", ""] {
+            assert!(!super::valid_color(bad), "{bad}");
+        }
+    }
+
     #[test]
     fn color_is_stable_hex() {
         let c = super::color("Alice");
