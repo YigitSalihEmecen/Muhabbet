@@ -1,5 +1,5 @@
 use rune::text::{Link, Span};
-use rune::{Cx, El, FileDialogOptions, ScrollSpec, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
+use rune::{Cx, El, FileDialogOptions, ScrollSpec, Shadow, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
 
 use crate::api::{self, Message, VoiceMember};
 use crate::ui::{self, *};
@@ -122,27 +122,6 @@ fn shell(s: &State) -> El {
 
 fn sidebar(s: &State) -> El {
     let me = s.me.clone();
-    let channels = s.channels.iter().filter(|c| c.kind == "text").map(|c| {
-        let on = c.id == s.current && s.stage.is_none();
-        let id = c.id;
-        row().key(format!("ch-{id}"))
-            .role("button")
-            .label(c.name.clone())
-            .focusable(true)
-            .hit()
-            .h(36.0)
-            .px(10.0)
-            .gap(8.0)
-            .center_y()
-            .radius(9.0)
-            .fill(if on { INK() } else { INK().alpha(0.0) })
-            .hover_fill(if on { INK() } else { INK().alpha(0.06) })
-            .press_scale(0.98)
-            .motion(SNAP)
-            .child(icon(&ic::HASH, 16.0).color(if on { IVORY().alpha(0.65) } else { MUTED() }))
-            .child(text(c.name.clone()).font(font(14.5, if on { 650.0 } else { 520.0 })).color(if on { IVORY() } else { INK() }))
-            .on_press_tx(move |s: &mut State, tx| crate::open_channel(s, id, tx))
-    });
     let me_card = me.map(|u| {
         row().key("me")
             .w_full()
@@ -165,7 +144,6 @@ fn sidebar(s: &State) -> El {
     glass(col().key("sidebar").w(236.0).h_full().padding(14.0).pt(54.0).gap(16.0), 22.0)
         .child(el().absolute(0.0, 0.0).w_full().h(50.0).window_drag())
         .child(row().gap(10.0).center_y().px(4.0).child(logo(30.0)).child(text("muhabbet.").font(serif(24.0, 650.0)).color(INK())))
-        .child(col().gap(4.0).child(label_caps("Text").px(10.0).pb(4.0)).children(channels))
         .child(spacer())
         .child(online_list(s))
         .children(me_card)
@@ -508,17 +486,17 @@ fn voice_panel(s: &State) -> El {
 fn dock(s: &State, ch: i64) -> El {
     let c = &s.call;
     let name = s.channels.iter().find(|x| x.id == ch).map(|x| x.name.clone()).unwrap_or_default();
-    let status = |label: String, color| row().h(24.0).px(9.0).gap(6.0).center_y().radius(7.0).fill(IVORY()).border(1.5, INK()).child(el().size(7.0, 7.0).radius(3.5).fill(color)).child(text(label).font(mono(10.0, 650.0)).color(INK()).max_w(220.0).truncate());
+    let status = ui::engraved;
     let screen_on = c.screen.is_some();
     let music_on = c.music.is_some();
     ui::chrome(col().key("dock").w_full().padding(12.0).gap(10.0), 18.0)
         .child(chrome_fill(18.0))
         .child(row().w_full().center_y().gap(8.0)
-            .child(el().size(9.0, 9.0).radius(4.5).fill(OLIVE()).border(1.5, INK()))
+            .child(el().size(9.0, 9.0).radius(4.5).fill(rgb(0x111111)).box_shadow(Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 2.5, color: rgb(0xFFFFFF).alpha(0.6), inset: false }))
             .child(text("Connected").font(font(13.0, 750.0)).color(rgb(0x111111)))
             .child(text(format!("· {name}")).font(font(13.0, 500.0)).color(rgb(0x111111).alpha(0.7)).truncate()))
-        .children(c.screen.clone().map(|l| status(format!("SCREEN {l}"), CLAY())))
-        .children(c.music.clone().map(|l| status(format!("MUSIC-BOT · {l}"), CLAY())))
+        .children(c.screen.clone().map(|l| status(format!("SCREEN {l}"), rgb(0x111111))))
+        .children(c.music.clone().map(|l| status(format!("MUSIC-BOT · {l}"), rgb(0x111111))))
         .child(row().w_full().gap(6.0).center_y()
             .child(round("dock-mic", if c.muted { "Unmute" } else { "Mute" }, if c.muted || c.deafened { &ic::MIC_OFF } else { &ic::MIC }, c.muted || c.deafened, false).on_press(|s: &mut State| crate::toggle_mute(s)))
             .child(round("dock-deaf", if c.deafened { "Undeafen" } else { "Deafen" }, if c.deafened { &ic::DEAF } else { &ic::HEADPHONES }, c.deafened, false).on_press(|s: &mut State| crate::toggle_deafen(s)))
@@ -592,7 +570,7 @@ fn settings(s: &State) -> El {
     });
     let empty = |what: &str| text(format!("No {what} found yet.")).font(font(13.0, 450.0)).color(FAINT());
     sheet("settings", "Settings", "Appearance, and what you talk into and listen through.", 480.0)
-        .child(col().key("settings-body").w_full().gap(18.0).grow(1.0).shrink().min_h(0.0).scroll(ScrollSpec { stick_bottom: false })
+        .child(col().key("settings-body").w_full().gap(18.0)
             .child(col().gap(8.0).child(label_caps("Appearance")).child(segmented("theme", ["Light".to_owned(), "Dark".to_owned()], s.cfg.dark as usize, |s, i| {
                 s.cfg.dark = i == 1;
                 crate::ui::set_dark(s.cfg.dark);
@@ -628,7 +606,7 @@ fn screen_picker(s: &State) -> El {
         })),
     };
     sheet("screen-picker", "Share your screen", "Choose a screen or window. Hardware-encoded H.264, straight from the GPU.", 600.0)
-        .child(col().key("src-list").w_full().grow(1.0).shrink().min_h(0.0).max_h(300.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
+        .child(col().key("src-list").w_full().h(300.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
         .child(row().w_full().gap(14.0)
             .child(col().grow(1.0).gap(8.0).child(label_caps("Resolution")).child(segmented("res", RESOLUTIONS.map(|r| r.0.to_owned()), s.cfg.res, |s, i| s.cfg.res = i)))
             .child(col().grow(1.0).gap(8.0).child(label_caps("Frame rate")).child(segmented("fps", FRAMERATES.map(|f| f.to_string()), s.cfg.fps, |s, i| s.cfg.fps = i))))
@@ -646,7 +624,7 @@ fn music_picker(s: &State) -> El {
         })),
     };
     sheet("music-picker", "Share music", "Only this app's sound goes out, in stereo, as a separate “music-bot” in the call.", 460.0)
-        .child(col().key("app-list").w_full().grow(1.0).shrink().min_h(0.0).max_h(340.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
+        .child(col().key("app-list").w_full().h(300.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
         .child(row().w_full().gap(10.0).child(spacer())
             .child(button("music-cancel", "Cancel", Tone::Ghost).on_press(|s: &mut State| s.modal = Modal::None))
             .child(button("music-go", "Start music-bot", Tone::Olive).disabled(s.pick.is_none()).on_press_tx(crate::start_music)))

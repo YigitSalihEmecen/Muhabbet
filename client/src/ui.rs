@@ -130,12 +130,14 @@ pub fn button(key: &str, label: &str, t: Tone) -> El {
     b
 }
 
-/// A round control (mic, camera…), filled when active.
+/// A control recessed into the chrome dock: a shallow well with a lit lower lip, filled dark
+/// when active, sinking further when pressed.
 pub fn round(key: &str, label: &str, i: &'static Icon, on: bool, danger: bool) -> El {
+    let ink = rgb(0x111111);
     let (bg, fg) = match (on, danger) {
-        (_, true) => (RED(), IVORY()),
-        (true, _) => (INK(), IVORY()),
-        _ => (IVORY(), INK()),
+        (_, true) => (rgb(0xB8473C).alpha(0.92), rgb(0xFFFFFF)),
+        (true, _) => (ink.alpha(0.86), rgb(0xF2F2F2)),
+        _ => (ink.alpha(0.07), ink.alpha(0.82)),
     };
     el().key(key)
         .role("button")
@@ -147,13 +149,24 @@ pub fn round(key: &str, label: &str, i: &'static Icon, on: bool, danger: bool) -
         .radius(20.0)
         .center()
         .fill(bg)
-        .border(2.0, INK())
-        .box_shadow(hard(2.0))
-        .press_offset(2.0, 2.0)
+        .border_sides([0.0, 0.0, 1.2, 0.0], rgb(0xFFFFFF).alpha(0.75))
+        .box_shadow(Shadow { x: 0.0, y: 2.0, blur: 4.0, spread: 0.0, color: rgb(0).alpha(if on || danger { 0.6 } else { 0.35 }), inset: true })
+        .hover_brightness(1.08)
+        .press_scale(0.92)
         .press_motion(SNAP, POP)
-        .hover_brightness(1.06)
         .motion(SNAP)
         .child(icon(i, 18.0).color(fg))
+}
+
+/// A readout engraved into the chrome dock.
+pub fn engraved(label: String, dot: Color) -> El {
+    let ink = rgb(0x111111);
+    row().h(24.0).px(9.0).gap(6.0).center_y().radius(7.0)
+        .fill(ink.alpha(0.06))
+        .border_sides([0.0, 0.0, 1.0, 0.0], rgb(0xFFFFFF).alpha(0.7))
+        .box_shadow(Shadow { x: 0.0, y: 1.5, blur: 3.0, spread: 0.0, color: rgb(0).alpha(0.3), inset: true })
+        .child(el().size(7.0, 7.0).radius(3.5).fill(dot))
+        .child(text(label).font(mono(10.0, 650.0)).color(ink).max_w(220.0).truncate())
 }
 
 pub fn label_caps(s: &str) -> El {
@@ -186,7 +199,7 @@ pub fn gray_of(c: Color) -> Color {
 
 /// A liquid-chrome capsule drawn by the compositor (see `fx.rs`), with content on top.
 pub fn chrome(e: El, radius: f32) -> El {
-    e.radius(radius).border(2.0, INK()).box_shadow(hard(2.0)).clip_rounded(radius)
+    e.radius(radius).border(2.0, rgb(0x111111)).box_shadow(Shadow { x: 2.0, y: 2.0, blur: 0.0, spread: 0.0, color: rgb(0x111111), inset: false }).clip_rounded(radius)
 }
 
 pub fn chrome_fill(radius: f32) -> El {
