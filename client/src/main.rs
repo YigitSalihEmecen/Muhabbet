@@ -4,6 +4,7 @@ mod denoise;
 mod capture;
 mod fx;
 mod ink;
+mod overlay;
 mod perf;
 mod player;
 mod retro;
@@ -664,7 +665,7 @@ pub fn start_screen(s: &mut State) {
     let Some(src) = s.pick.and_then(|i| s.sources.as_ref().ok()?.get(i).cloned()) else { return };
     s.modal = Modal::None;
     s.cfg.save();
-    ink::overlay::set_region((!src.window).then_some(src.id), src.window.then_some(src.frame));
+    overlay::set_region((!src.window).then_some(src.id), src.window.then_some(src.frame));
     call::send(call::Cmd::Screen(Some(call::ScreenOpts { src, height: RESOLUTIONS[s.cfg.res].1, fps: FRAMERATES[s.cfg.fps] })));
 }
 
@@ -709,7 +710,7 @@ fn on_call(s: &mut State, r: call::Report, tx: &mut Tx) {
             s.stage = None;
             s.pen = None;
             s.ink.clear();
-            ink::overlay::set_region(None, None);
+            overlay::set_region(None, None);
             if s.full.take().is_some() {
                 tx.set_full_screen(false);
             }
@@ -742,7 +743,7 @@ fn on_call(s: &mut State, r: call::Report, tx: &mut Tx) {
                 sfx::play(if v.is_some() { sfx::Sfx::ScreenOn } else { sfx::Sfx::ScreenOff });
             }
             if v.is_none() {
-                ink::overlay::set_region(None, None);
+                overlay::set_region(None, None);
             }
             s.call.screen = v;
             s.send_voice_state();
@@ -782,7 +783,6 @@ fn waker_of(_: &State) -> Waker {
 
 fn setup(s: &mut State, waker: Waker) {
     WAKER.with(|w| *w.borrow_mut() = Some(waker.clone()));
-    ink::HANDLE.with(|h| *h.borrow_mut() = Some(s.handle.clone()));
     s.images = Some(ImageCache::new(waker));
 }
 

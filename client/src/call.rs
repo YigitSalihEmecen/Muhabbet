@@ -94,11 +94,11 @@ impl Meter {
         self.size.store((w as u64) << 32 | h as u64, Relaxed);
     }
 
-    /// Width over height of the last frame, once one arrived.
-    pub fn aspect(&self) -> Option<f32> {
+    /// The last frame's pixel size, once one arrived.
+    pub fn size(&self) -> Option<(u32, u32)> {
         let s = self.size.load(Relaxed);
         let (w, h) = ((s >> 32) as u32, s as u32);
-        (h > 0).then(|| w as f32 / h as f32)
+        (w > 0 && h > 0).then_some((w, h))
     }
 
     fn label(&self, low: Option<Retro>) -> String {

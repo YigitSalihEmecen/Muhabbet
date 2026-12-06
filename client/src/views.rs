@@ -392,16 +392,16 @@ fn ink_layer(s: &State, t: &crate::call::Tile) -> Vec<El> {
     if !t.screen {
         return vec![];
     }
-    let aspect = t.meter.aspect();
+    let size = t.meter.size();
     let mut out: Vec<El> = s.ink.iter().filter(|k| k.target == t.identity).map(|k| {
         let (pts, color) = (k.pts.clone(), k.color);
         rune::canvas_with(move |[w, h], _| {
-            let [x0, y0, cw, ch] = crate::ink::fit(w, h, aspect);
+            let [x0, y0, cw, ch] = crate::ink::fit(w, h, size);
             let mut p: Vec<[f32; 2]> = pts.iter().map(|&[x, y]| [x0 + x * cw, y0 + y * ch]).collect();
             if p.len() == 1 {
                 p.push([p[0][0] + 0.1, p[0][1]]);
             }
-            rune::Shape::new().stroke(p, 4.0, color)
+            rune::Shape::new().stroke(p, crate::overlay::stroke_width(cw), color)
         })
         .key(format!("ink-{}-{}", t.key, k.key))
         .absolute(0.0, 0.0)
@@ -412,7 +412,7 @@ fn ink_layer(s: &State, t: &crate::call::Tile) -> Vec<El> {
     if s.pen.as_ref() == Some(&t.key) {
         let target = t.identity.clone();
         out.push(el().key(format!("pad-{}", t.key)).absolute(0.0, 0.0).w_full().h_full().hit().cursor(rune::Cursor::Crosshair)
-            .on_drag(move |s: &mut State, d: &mut rune::Drag, _: &mut Tx| crate::ink::drag(s, &target, aspect, d)));
+            .on_drag(move |s: &mut State, d: &mut rune::Drag, _: &mut Tx| crate::ink::drag(s, &target, size, d)));
     }
     out
 }
