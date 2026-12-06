@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = ["client"]
+exclude = ["server"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "abort"
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "7619fbded72a0f3d456662fe2c94f49c06ad8715" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "7619fbded72a0f3d456662fe2c94f49c06ad8715" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "7619fbded72a0f3d456662fe2c94f49c06ad8715" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "7619fbded72a0f3d456662fe2c94f49c06ad8715" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "7619fbded72a0f3d456662fe2c94f49c06ad8715" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "7619fbded72a0f3d456662fe2c94f49c06ad8715" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "7619fbded72a0f3d456662fe2c94f49c06ad8715" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "7619fbded72a0f3d456662fe2c94f49c06ad8715" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "7619fbded72a0f3d456662fe2c94f49c06ad8715" }

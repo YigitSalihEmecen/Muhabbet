@@ -1,0 +1,13 @@
+[Unit]
+Description=Muhabbet API server
+After=network-online.target
+
+[Service]
+EnvironmentFile=%h/muhabbet/env
+Environment=RUST_LOG=info MALLOC_ARENA_MAX=1 MALLOC_MMAP_THRESHOLD_=65536
+ExecStart=%h/muhabbet/bin/muhabbet-server
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

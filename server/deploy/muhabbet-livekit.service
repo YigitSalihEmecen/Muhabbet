@@ -1,0 +1,11 @@
+[Unit]
+Description=Muhabbet LiveKit SFU
+After=network-online.target
+
+[Service]
+ExecStart=%h/muhabbet/bin/livekit-server --config %h/muhabbet/livekit.yaml
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

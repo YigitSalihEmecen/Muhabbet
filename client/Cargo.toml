@@ -1,0 +1,30 @@
+[package]
+name = "muhabbet"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "7619fbded72a0f3d456662fe2c94f49c06ad8715", features = ["native-file-dialog"] }
+rune-fx = { git = "https://github.com/anomalyco/rune", rev = "7619fbded72a0f3d456662fe2c94f49c06ad8715" }
+wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "metal"] }
+livekit = { version = "0.12.2" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+tokio-tungstenite = "0.28"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+env_logger = "0.11"
+dirs = "6"
+urlencoding = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+screencapturekit = "12"
+objc2 = "0.6"
+objc2-core-foundation = "0.3"
+dispatch2 = "0.3"
+objc2-foundation = { version = "0.3", features = ["NSDictionary", "NSString", "NSValue", "NSError"] }
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "AVCaptureDevice", "AVCaptureInput", "AVCaptureOutputBase", "AVCaptureSession", "AVCaptureSessionPreset", "AVCaptureVideoDataOutput", "AVMediaFormat", "dispatch2", "objc2-core-media", "block2"] }
+objc2-core-media = { version = "0.3", features = ["CMSampleBuffer", "objc2-core-video"] }

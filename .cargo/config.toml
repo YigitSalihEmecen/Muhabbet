@@ -1,0 +1,8 @@
+[build]
+target-dir = "/Users/yigitsalihemecen/Library/Caches/muhabbet-target"
+
+[target.aarch64-apple-darwin]
+rustflags = ["-L", "native=/Library/Developer/CommandLineTools/usr/lib/swift/macosx"]
+
+[env]
+MACOSX_DEPLOYMENT_TARGET = "14.0"
