@@ -364,9 +364,15 @@ async fn handle(cmd: Cmd, live: &mut Option<Live>, events: &mut Option<mpsc::Unb
 
 /// Hands a captured CVPixelBuffer to the encoder (and optionally a local preview) without copying.
 fn feed(source: &NativeVideoSource, preview: Option<&NativeSurface>, pb: *mut std::ffi::c_void, t0: Instant) {
-    // SAFETY: `pb` is a live CVPixelBuffer for the duration of the capture callback; both
-    // consumers retain it.
-    let buffer = unsafe { NativeBuffer::from_cv_pixel_buffer(pb) };
+    unsafe extern "C" {
+        fn CFRetain(cf: *const std::ffi::c_void) -> *const std::ffi::c_void;
+    }
+    // SAFETY: `pb` is a live CVPixelBuffer for the duration of the capture callback.
+    // webrtc's wrapper releases the buffer it is given, so hand it its own reference.
+    let buffer = unsafe {
+        CFRetain(pb);
+        NativeBuffer::from_cv_pixel_buffer(pb)
+    };
     let frame = VideoFrame { rotation: VideoRotation::VideoRotation0, timestamp_us: t0.elapsed().as_micros() as i64, frame_metadata: None, buffer };
     source.capture_frame(&frame);
     if let Some(p) = preview {
