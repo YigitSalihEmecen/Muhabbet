@@ -2,6 +2,9 @@ mod api;
 mod call;
 mod capture;
 mod fx;
+mod player;
+mod retro;
+mod sfx;
 mod ui;
 mod views;
 
@@ -31,6 +34,21 @@ pub struct Config {
     pub fps: usize,
     #[serde(default)]
     pub dark: bool,
+    /// 0 off, otherwise 1 + index into `retro::Retro::ALL`.
+    #[serde(default)]
+    pub low: usize,
+    #[serde(default = "full")]
+    pub music_volume: f32,
+}
+
+fn full() -> f32 {
+    0.8
+}
+
+impl Config {
+    pub fn retro(&self) -> Option<retro::Retro> {
+        self.low.checked_sub(1).and_then(|i| retro::Retro::ALL.get(i).copied())
+    }
 }
 
 fn config_path() -> PathBuf {
@@ -99,6 +117,7 @@ pub struct CallUi {
     pub screen: Option<String>,
     pub music: Option<String>,
     pub tiles: Vec<call::Tile>,
+    pub quality: HashMap<String, String>,
     pub speaking: HashSet<String>,
 }
 
@@ -304,7 +323,7 @@ fn restore(s: &mut State) {
     });
 }
 
-fn enter(s: &mut State, session: Session, user: User, tx: &mut Tx) {
+fn enter(s: &mut State, session: Session, user: User, _tx: &mut Tx) {
     s.me = Some(user);
     s.screen = Screen::Main;
     s.shimmer();
@@ -322,6 +341,7 @@ fn enter(s: &mut State, session: Session, user: User, tx: &mut Tx) {
         Err(e) => s.toast(e, tx),
     });
     call::send(call::Cmd::Devices);
+    call::send(call::Cmd::MusicVolume(s.cfg.music_volume));
 }
 
 pub fn logout(s: &mut State, tx: &mut Tx) {
@@ -352,8 +372,12 @@ fn on_event(s: &mut State, ev: Event, tx: &mut Tx) {
         Event::Message { message } => {
             let ch = message.channel_id;
             fetch_images(s, std::slice::from_ref(&message));
+            let mine = s.me.as_ref().is_some_and(|me| me.id == message.author.id);
             let list = s.messages.entry(ch).or_default();
             if !list.iter().any(|m| m.id == message.id) {
+                if !mine {
+                    sfx::play(sfx::Sfx::Message);
+                }
                 list.push(message);
             }
             if ch == s.current {
@@ -361,11 +385,63 @@ fn on_event(s: &mut State, ev: Event, tx: &mut Tx) {
             }
         }
         Event::Online { users } => s.online = users,
+        Event::User { user } => recolor(s, &user),
         Event::Voice { channel_id, members } => {
+            if s.call.channel == Some(channel_id) {
+                let me = s.me_id();
+                let others = |v: &[VoiceMember]| v.iter().filter(|m| !m.bot && m.user_id != me).map(|m| m.user_id).collect::<HashSet<_>>();
+                let (before, after) = (others(s.voice.get(&channel_id).map_or(&[][..], |v| v)), others(&members));
+                if after.difference(&before).next().is_some() {
+                    sfx::play(sfx::Sfx::Join);
+                } else if before.difference(&after).next().is_some() {
+                    sfx::play(sfx::Sfx::Leave);
+                }
+            }
             s.voice.insert(channel_id, members);
         }
         Event::Pong | Event::Unknown => {}
     }
+}
+
+fn recolor(s: &mut State, u: &User) {
+    for m in s.messages.values_mut().flatten().filter(|m| m.author.id == u.id) {
+        m.author.color = u.color.clone();
+    }
+    if s.me.as_ref().is_some_and(|me| me.id == u.id) {
+        s.me = Some(u.clone());
+    }
+}
+
+/// Picks this user's chrome tint; everyone sees it as soon as the server broadcasts it.
+pub fn toggle_camera(s: &mut State) {
+    call::send(call::Cmd::Camera { on: !s.call.camera, low: s.cfg.retro() });
+}
+
+pub fn set_low(s: &mut State, i: usize) {
+    s.cfg.low = i;
+    s.cfg.save();
+    if s.call.camera {
+        call::send(call::Cmd::Camera { on: true, low: s.cfg.retro() });
+    }
+}
+
+pub fn set_music_volume(s: &mut State, v: f32) {
+    s.cfg.music_volume = v;
+    s.cfg.save();
+    call::send(call::Cmd::MusicVolume(v));
+}
+
+pub fn set_tint(s: &mut State, color: &str) {
+    let Some(c) = s.session.clone() else { return };
+    if let Some(me) = s.me.clone() {
+        recolor(s, &User { color: color.to_owned(), ..me });
+    }
+    s.shimmer();
+    let color = color.to_owned();
+    s.spawn(async move { c.set_color(color).await }, |s, r, tx| match r {
+        Ok(u) => recolor(s, &u),
+        Err(e) => s.toast(e, tx),
+    });
 }
 
 // ---------- chat ----------
@@ -426,6 +502,7 @@ pub fn send_message(s: &mut State, tx: &mut Tx) {
     let ch = s.current;
     s.draft.clear();
     s.uploads.clear();
+    sfx::play(sfx::Sfx::Send);
     tx.scroll_to_bottom("messages");
     s.spawn(async move { c.send(ch, text, files).await }, |s, r, tx| {
         if let Err(e) = r {
@@ -575,6 +652,7 @@ fn on_call(s: &mut State, r: call::Report, tx: &mut Tx) {
     match r {
         Joined(ch) => {
             s.call = CallUi { channel: Some(ch), ..CallUi::default() };
+            sfx::play(sfx::Sfx::Join);
             s.ws_send(serde_json::json!({ "t": "voice_join", "channel_id": ch }));
             s.send_voice_state();
             s.shimmer();
@@ -585,6 +663,7 @@ fn on_call(s: &mut State, r: call::Report, tx: &mut Tx) {
             s.stage = None;
             if was {
                 s.ws_send(serde_json::json!({ "t": "voice_leave" }));
+                sfx::play(sfx::Sfx::Leave);
             }
             if let Some(r) = reason {
                 s.toast(r, tx);
@@ -600,7 +679,11 @@ fn on_call(s: &mut State, r: call::Report, tx: &mut Tx) {
             s.call.tiles = t;
         }
         Speaking(ids) => s.call.speaking = ids.into_iter().collect(),
+        Quality(q) => s.call.quality = q,
         Screen(v) => {
+            if v.is_some() != s.call.screen.is_some() {
+                sfx::play(if v.is_some() { sfx::Sfx::ScreenOn } else { sfx::Sfx::ScreenOff });
+            }
             s.call.screen = v;
             s.send_voice_state();
         }
@@ -609,6 +692,9 @@ fn on_call(s: &mut State, r: call::Report, tx: &mut Tx) {
             s.send_voice_state();
         }
         Camera(on) => {
+            if on != s.call.camera {
+                sfx::play(if on { sfx::Sfx::CameraOn } else { sfx::Sfx::CameraOff });
+            }
             s.call.camera = on;
             s.send_voice_state();
         }

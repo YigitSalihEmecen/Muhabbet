@@ -1,11 +1,37 @@
-//! Draws `rune::effect(1)` slots as liquid chrome. The metal is still unless `State::shimmer_until`
+//! Draws `rune::effect` slots as liquid chrome. The metal is still unless `State::shimmer_until`
 //! is in the future, so a resting window costs nothing.
+//!
+//! [`BAR`] is the dock's slab. [`KEY`] caps share its window-anchored surface, so they read as
+//! domes pushed out of the same sheet and slide through its reflections as the window resizes.
+//! [`BALL`] is a self-contained tinted sphere (avatars).
 
 use rune::compose::{Compositor, Frame};
 use rune::render::{EffectPhase, EffectSite, KIND_EFFECT};
-use rune_fx::{Fx, FxFrame, FxOptions, FxRenderer, FxSlot, LiquidMetalParams, Shape};
+use rune_fx::{FillAnchor, Fx, FxFrame, FxOptions, FxRenderer, FxSlot, LiquidMetalParams, Shape};
 
 use crate::State;
+
+pub const BAR: u32 = 1;
+pub const KEY: u32 = 2;
+pub const BALL: u32 = 3;
+
+/// The `effect_data` payload that tints a slot's metal (`0xRRGGBB`).
+pub fn tint(hex: u32) -> [f32; 4] {
+    [f32::from_bits(hex), 1.0, 0.0, 0.0]
+}
+
+fn metal(mark: u32, data: [f32; 4], radius: f32) -> LiquidMetalParams {
+    let base = LiquidMetalParams { flow: 0.35, ..LiquidMetalParams::chrome() };
+    let mut p = match mark {
+        KEY => LiquidMetalParams { bevel: radius * 0.7, dome: 0.8, contrast: 1.05, ..base },
+        BALL => LiquidMetalParams { bevel: radius, dome: 1.0, flow: 0.2, scale: 60.0, contrast: 1.1, anchor: FillAnchor::Element, ..base },
+        _ => base,
+    };
+    if data[1] == 1.0 {
+        p.tint = rune_fx::rgb(data[0].to_bits());
+    }
+    p
+}
 
 #[derive(Default)]
 pub struct Chrome {
@@ -44,7 +70,7 @@ impl Compositor<State> for Chrome {
                 let k = i.params[3];
                 let [x, y, w, h] = i.rect.map(|v| v / k);
                 let r = i.radii.iter().fold(0.0f32, |a, v| a.max(v.abs())) / k;
-                Fx::fill(LiquidMetalParams { flow: 0.35, ..LiquidMetalParams::chrome() }).on(Shape::rounded(x, y, w, h, r)).at(1.7 + t).opacity(i.fill[3])
+                Fx::fill(metal(i.effect_mark().unwrap_or(BAR), i.uv, r)).on(Shape::rounded(x, y, w, h, r)).at(1.7 + t).opacity(i.fill[3])
             })
             .collect();
         let places: Vec<_> = slots.iter().map(|(_, i)| FxSlot::default().scale(i.params[3]).clip(i.clip, i.fade)).collect();

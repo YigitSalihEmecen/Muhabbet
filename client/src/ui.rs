@@ -9,10 +9,6 @@ pub const fn rgb(v: u32) -> Color {
     Color { r: ((v >> 16) & 255) as f32 / 255.0, g: ((v >> 8) & 255) as f32 / 255.0, b: (v & 255) as f32 / 255.0, a: 1.0 }
 }
 
-pub fn hexc(s: &str) -> Color {
-    rune::color::hex(s).unwrap_or(CLAY())
-}
-
 static DARK: AtomicBool = AtomicBool::new(false);
 
 pub fn set_dark(on: bool) {
@@ -48,13 +44,16 @@ tone_color! {
     WHITE = 0xFFFFFF / 0x0A0A0A;
 }
 
-pub const SERIF: Family = Family::Named("Iowan Old Style, Georgia, serif");
+/// Display face: high-contrast Didone for titles, always at its regular cut.
+pub const SERIF: Family = Family::Named("Didot, Bodoni 72, Iowan Old Style, serif");
+/// Text face: Avenir Next's geometric warmth for everything people read and type.
+pub const SANS: Family = Family::Named("Avenir Next, Helvetica Neue, sans-serif");
 
-pub const fn font(size: f32, weight: f32) -> TextStyle {
-    TextStyle::new(size, weight)
+pub fn font(size: f32, weight: f32) -> TextStyle {
+    TextStyle { family: SANS, ..TextStyle::new(size, weight) }
 }
-pub fn serif(size: f32, weight: f32) -> TextStyle {
-    TextStyle { family: SERIF, ..TextStyle::new(size, weight) }
+pub fn serif(size: f32, _weight: f32) -> TextStyle {
+    TextStyle { family: SERIF, tracking: 0.2, ..TextStyle::new(size, 400.0) }
 }
 pub fn mono(size: f32, weight: f32) -> TextStyle {
     TextStyle { family: Family::SystemMono, tracking: 0.6, ..TextStyle::new(size, weight) }
@@ -125,15 +124,21 @@ pub fn button(key: &str, label: &str, t: Tone) -> El {
     b
 }
 
-/// A round key on the chrome bar: a bright cap seated in the metal, solid ink when active,
-/// red for leave. It sinks into its seat when pressed.
+/// A round key on the chrome bar, like a machined knob: a chrome rim raised out of the bar's own
+/// metal (same window-anchored surface, so its reflections flow with the bar as the window
+/// resizes) around a polished face. Active faces go gunmetal, leave runs red.
 pub fn key_button(key: &str, label: &str, i: &'static Icon, on: bool, danger: bool) -> El {
     let ink = rgb(0x111111);
-    let (bg, fg) = match (on, danger) {
-        (_, true) => (rgb(0xC6463A), rgb(0xFFFFFF)),
-        (true, _) => (ink, rgb(0xFFFFFF)),
-        _ => (rgb(0xFFFFFF).alpha(0.92), ink),
+    let (hi, lo, fg) = match (on, danger) {
+        (_, true) => (0xF08A7E, 0xB4362C, rgb(0xFFFFFF)),
+        (true, _) => (0x6A6E75, 0x17191C, rgb(0xFFFFFF)),
+        _ => (0xFFFFFF, 0xC9CDD2, ink),
     };
+    let face = el().size(32.0, 32.0).radius(16.0).center()
+        .radial_gradient([0.5, 0.28], 24.0, [(0.0, rgb(hi)), (1.0, rgb(lo))])
+        .border(1.0, ink.alpha(0.45))
+        .box_shadow(Shadow { x: 0.0, y: 1.5, blur: 2.5, spread: 0.0, color: rgb(0).alpha(0.4), inset: false })
+        .child(icon(i, 17.0).color(fg));
     el().key(key)
         .role("button")
         .label(label)
@@ -143,43 +148,33 @@ pub fn key_button(key: &str, label: &str, i: &'static Icon, on: bool, danger: bo
         .size(44.0, 44.0)
         .radius(22.0)
         .center()
-        .fill(bg)
-        .border(1.0, ink.alpha(if on || danger { 0.9 } else { 0.38 }))
-        .box_shadow(Shadow { x: 0.0, y: -2.5, blur: 3.0, spread: 0.0, color: rgb(0).alpha(if on || danger { 0.4 } else { 0.16 }), inset: true })
-        .hover_brightness(if on || danger { 1.18 } else { 0.96 })
+        .border(1.0, ink.alpha(0.6))
+        .box_shadow(Shadow { x: 0.0, y: 1.0, blur: 0.0, spread: 0.5, color: rgb(0xFFFFFF).alpha(0.55), inset: false })
+        .hover_brightness(1.08)
         .press_scale(0.9)
         .press_motion(SNAP, POP)
         .motion(SNAP)
-        .child(icon(i, 19.0).color(fg))
+        .child(rune::effect(crate::fx::KEY).absolute(0.0, 0.0).w_full().h_full().radius(22.0))
+        .child(face)
+}
+
+/// `#rrggbb` as `0xRRGGBB`, falling back to plain chrome.
+pub fn hex_u32(c: &str) -> u32 {
+    c.strip_prefix('#').and_then(|h| u32::from_str_radix(h, 16).ok()).unwrap_or(0xE9ECF0)
+}
+
+/// A user as a sphere of chrome in their chosen tint.
+pub fn ball(color: &str, size: f32) -> El {
+    el().size(size, size)
+        .radius(size / 2.0)
+        .box_shadow(Shadow { x: 0.0, y: size * 0.08, blur: size * 0.16, spread: 0.0, color: rgb(0).alpha(0.28), inset: false })
+        .child(rune::effect(crate::fx::BALL).effect_data(crate::fx::tint(hex_u32(color))).absolute(0.0, 0.0).w_full().h_full().radius(size / 2.0))
 }
 
 pub fn label_caps(s: &str) -> El {
     text(s.to_uppercase()).font(mono(10.5, 600.0)).color(FAINT())
 }
 
-pub fn avatar(name: &str, color: Color, size: f32, speaking: bool) -> El {
-    let initial: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-    let ring = if speaking { OLIVE() } else { INK() };
-    el().size(size, size)
-        .radius(size / 2.0)
-        .center()
-        .fill(gray_of(color))
-        .border(if speaking { 2.5 } else { 1.5 }, ring)
-        .box_shadow(if speaking {
-            Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 3.0, color: OLIVE().alpha(0.35), inset: false }
-        } else {
-            Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.0, color: OLIVE().alpha(0.0), inset: false }
-        })
-        .motion(POP)
-        .child(text(initial).font(font(size * 0.44, 750.0)).color(INK()))
-}
-
-/// A user's colour as a gray, so identities stay distinguishable without breaking the monochrome.
-pub fn gray_of(c: Color) -> Color {
-    let l = 0.3 * c.r + 0.59 * c.g + 0.11 * c.b;
-    let v = if is_dark() { 0.18 + l * 0.22 } else { 0.62 + l * 0.32 };
-    Color { r: v, g: v, b: v, a: 1.0 }
-}
 
 /// A liquid-chrome capsule drawn by the compositor (see `fx.rs`), with content on top.
 pub fn chrome(e: El, radius: f32) -> El {
@@ -187,7 +182,7 @@ pub fn chrome(e: El, radius: f32) -> El {
 }
 
 pub fn chrome_fill(radius: f32) -> El {
-    rune::effect(1).absolute(0.0, 0.0).w_full().h_full().radius(radius)
+    rune::effect(crate::fx::BAR).absolute(0.0, 0.0).w_full().h_full().radius(radius)
 }
 
 /// The soft colour field behind every glass surface.
@@ -212,9 +207,6 @@ pub fn spacer() -> El {
 }
 
 
-pub fn pill(s: &str, bg: Color, fg: Color) -> El {
-    row().h(22.0).px(9.0).center().radius(11.0).fill(bg).border(1.5, INK()).child(text(s).font(mono(10.5, 650.0)).color(fg))
-}
 
 
 macro_rules! lucide {
@@ -241,6 +233,7 @@ pub mod ic {
     lucide!(CLIP, "paperclip", r#"<path d="m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485l8.379-8.551"/>"#);
     lucide!(SEND, "send", r#"<path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/>"#);
     lucide!(VOLUME, "volume-2", r#"<path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.364 18.364a9 9 0 0 0 0-12.728"/>"#);
+    lucide!(VOLUME_X, "volume-x", r#"<path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><line x1="22" x2="16" y1="9" y2="15"/><line x1="16" x2="22" y1="9" y2="15"/>"#);
     lucide!(X, "x", r#"<path d="M18 6 6 18"/><path d="m6 6 12 12"/>"#);
     lucide!(FILE, "file", r#"<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>"#);
     lucide!(CHAT, "message-square", r#"<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>"#);

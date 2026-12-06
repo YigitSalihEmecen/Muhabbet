@@ -63,6 +63,7 @@ pub enum Event {
     Hello { user: User, online: Vec<User>, voice: HashMap<String, Vec<VoiceMember>> },
     Message { message: Message },
     Online { users: Vec<User> },
+    User { user: User },
     Voice { channel_id: i64, members: Vec<VoiceMember> },
     Pong,
     #[serde(other)]
@@ -131,6 +132,10 @@ impl Session {
 
     pub async fn me(&self) -> Result<User, String> {
         self.json(self.req(reqwest::Method::GET, "/api/me")).await
+    }
+
+    pub async fn set_color(&self, color: String) -> Result<User, String> {
+        self.json(self.req(reqwest::Method::POST, "/api/me/color").json(&serde_json::json!({ "color": color }))).await
     }
 
     pub async fn channels(&self) -> Result<Vec<Channel>, String> {
