@@ -1,5 +1,6 @@
 #!/bin/bash
-# Builds Muhabbet.app (release) into dist/, ad-hoc signs it, installs it to /Applications and
+# Builds Muhabbet.app (release) into dist/, signs it with a stable self-signed identity (so
+# macOS privacy grants survive rebuilds), installs it to /Applications and
 # zips a copy to share. Usage: client/bundle.sh [--no-install]
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -33,7 +34,26 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 xattr -cr "$APP"
-codesign --force --deep --sign - --entitlements /dev/stdin "$APP" <<'ENT'
+SIGN="$HOME/.muhabbet-signing"; KC="$SIGN/signing.keychain-db"; ID="Muhabbet Self-Signed"
+if [ ! -f "$KC" ]; then
+  mkdir -p "$SIGN"; chmod 700 "$SIGN"
+  openssl rand -hex 24 > "$SIGN/pass"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=$ID" \
+    -addext "keyUsage=critical,digitalSignature" -addext "extendedKeyUsage=critical,codeSigning" \
+    -keyout "$SIGN/key.pem" -out "$SIGN/cert.pem" 2>/dev/null
+  openssl pkcs12 -export -inkey "$SIGN/key.pem" -in "$SIGN/cert.pem" -name "$ID" -passout "pass:$(cat "$SIGN/pass")" -out "$SIGN/id.p12"
+  security create-keychain -p "$(cat "$SIGN/pass")" "$KC"
+  security set-keychain-settings "$KC"
+  security import "$SIGN/id.p12" -k "$KC" -P "$(cat "$SIGN/pass")" -T /usr/bin/codesign >/dev/null
+  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$(cat "$SIGN/pass")" "$KC" >/dev/null
+  rm -f "$SIGN/key.pem" "$SIGN/id.p12"
+fi
+security unlock-keychain -p "$(cat "$SIGN/pass")" "$KC"
+HASH=$(openssl x509 -in "$SIGN/cert.pem" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')
+KEYCHAINS=$(security list-keychains -d user | tr -d '"' | xargs)
+security list-keychains -d user -s $KEYCHAINS "$KC"
+trap 'security list-keychains -d user -s $KEYCHAINS' EXIT
+codesign --force --deep --keychain "$KC" --sign "$HASH" --entitlements /dev/stdin "$APP" <<'ENT'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
