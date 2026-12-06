@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rune::{Color, El, Family, Icon, Shadow, Spring, TextStyle, col, el, icon, row, text};
+use rune::{Color, El, Family, Icon, Shadow, Spring, TextStyle, el, icon, row, text};
 
 pub const fn rgb(v: u32) -> Color {
     Color { r: ((v >> 16) & 255) as f32 / 255.0, g: ((v >> 8) & 255) as f32 / 255.0, b: (v & 255) as f32 / 255.0, a: 1.0 }
@@ -33,20 +33,19 @@ macro_rules! tone_color {
 }
 
 tone_color! {
-    INK = 0x111111 / 0xEDEDED;
-    IVORY = 0xF4F4F3 / 0x111111;
-    PAPER = 0xE9E9E8 / 0x1A1A1A;
-    LINE = 0xD8D8D6 / 0x2C2C2C;
-    MUTED = 0x5E5E5C / 0xA3A3A3;
-    FAINT = 0x8F8F8D / 0x6E6E6E;
-    CLAY = 0xCFCFCD / 0x3A3A3A;
-    CLAY_DEEP = 0x2A2A2A / 0xDADADA;
+    INK = 0x111111 / 0xF2F2F2;
+    IVORY = 0xF4F4F3 / 0x000000;
+    PAPER = 0xE9E9E8 / 0x0A0A0A;
+    MUTED = 0x5E5E5C / 0x9A9A9A;
+    FAINT = 0x8F8F8D / 0x5E5E5E;
+    CLAY = 0xCFCFCD / 0x262626;
+    CLAY_DEEP = 0x2A2A2A / 0xE6E6E6;
     OLIVE = 0x111111 / 0xFFFFFF;
-    SKY = 0xBDBDBB / 0x2A2A2A;
-    HEATHER = 0xFFFFFF / 0x3C3C3C;
-    SAND = 0xA9A9A7 / 0x202020;
+    SKY = 0xBDBDBB / 0x161616;
+    HEATHER = 0xFFFFFF / 0x1F1F1F;
+    SAND = 0xA9A9A7 / 0x0E0E0E;
     RED = 0xB8473C / 0xD0594C;
-    WHITE = 0xFFFFFF / 0x1B1B1B;
+    WHITE = 0xFFFFFF / 0x0A0A0A;
 }
 
 pub const SERIF: Family = Family::Named("Iowan Old Style, Georgia, serif");
@@ -85,21 +84,17 @@ pub fn slab(e: El, radius: f32, shadow: f32) -> El {
 }
 
 pub enum Tone {
-    Ink,
     Clay,
     Paper,
     Ghost,
-    Danger,
     Olive,
 }
 
 fn tone(t: &Tone) -> (Color, Color, Color) {
     match t {
-        Tone::Ink => (INK(), IVORY(), INK()),
         Tone::Clay => (CLAY(), INK(), INK()),
         Tone::Paper => (IVORY(), INK(), INK()),
         Tone::Ghost => (WHITE().alpha(0.0), INK(), INK().alpha(0.0)),
-        Tone::Danger => (RED(), IVORY(), INK()),
         Tone::Olive => (OLIVE(), IVORY(), INK()),
     }
 }
@@ -130,14 +125,14 @@ pub fn button(key: &str, label: &str, t: Tone) -> El {
     b
 }
 
-/// A control recessed into the chrome dock: a shallow well with a lit lower lip, filled dark
-/// when active, sinking further when pressed.
-pub fn round(key: &str, label: &str, i: &'static Icon, on: bool, danger: bool) -> El {
+/// A round key on the chrome bar: a bright cap seated in the metal, solid ink when active,
+/// red for leave. It sinks into its seat when pressed.
+pub fn key_button(key: &str, label: &str, i: &'static Icon, on: bool, danger: bool) -> El {
     let ink = rgb(0x111111);
     let (bg, fg) = match (on, danger) {
-        (_, true) => (rgb(0xB8473C).alpha(0.92), rgb(0xFFFFFF)),
-        (true, _) => (ink.alpha(0.86), rgb(0xF2F2F2)),
-        _ => (ink.alpha(0.07), ink.alpha(0.82)),
+        (_, true) => (rgb(0xC6463A), rgb(0xFFFFFF)),
+        (true, _) => (ink, rgb(0xFFFFFF)),
+        _ => (rgb(0xFFFFFF).alpha(0.92), ink),
     };
     el().key(key)
         .role("button")
@@ -145,28 +140,17 @@ pub fn round(key: &str, label: &str, i: &'static Icon, on: bool, danger: bool) -
         .help(label)
         .focusable(true)
         .hit()
-        .size(40.0, 40.0)
-        .radius(20.0)
+        .size(44.0, 44.0)
+        .radius(22.0)
         .center()
         .fill(bg)
-        .border_sides([0.0, 0.0, 1.2, 0.0], rgb(0xFFFFFF).alpha(0.75))
-        .box_shadow(Shadow { x: 0.0, y: 2.0, blur: 4.0, spread: 0.0, color: rgb(0).alpha(if on || danger { 0.6 } else { 0.35 }), inset: true })
-        .hover_brightness(1.08)
-        .press_scale(0.92)
+        .border(1.0, ink.alpha(if on || danger { 0.9 } else { 0.38 }))
+        .box_shadow(Shadow { x: 0.0, y: -2.5, blur: 3.0, spread: 0.0, color: rgb(0).alpha(if on || danger { 0.4 } else { 0.16 }), inset: true })
+        .hover_brightness(if on || danger { 1.18 } else { 0.96 })
+        .press_scale(0.9)
         .press_motion(SNAP, POP)
         .motion(SNAP)
-        .child(icon(i, 18.0).color(fg))
-}
-
-/// A readout engraved into the chrome dock.
-pub fn engraved(label: String, dot: Color) -> El {
-    let ink = rgb(0x111111);
-    row().h(24.0).px(9.0).gap(6.0).center_y().radius(7.0)
-        .fill(ink.alpha(0.06))
-        .border_sides([0.0, 0.0, 1.0, 0.0], rgb(0xFFFFFF).alpha(0.7))
-        .box_shadow(Shadow { x: 0.0, y: 1.5, blur: 3.0, spread: 0.0, color: rgb(0).alpha(0.3), inset: true })
-        .child(el().size(7.0, 7.0).radius(3.5).fill(dot))
-        .child(text(label).font(mono(10.0, 650.0)).color(ink).max_w(220.0).truncate())
+        .child(icon(i, 19.0).color(fg))
 }
 
 pub fn label_caps(s: &str) -> El {
@@ -208,8 +192,9 @@ pub fn chrome_fill(radius: f32) -> El {
 
 /// The soft colour field behind every glass surface.
 pub fn backdrop() -> El {
+    let k = if is_dark() { 0.3 } else { 1.0 };
     let blob = |x: f32, y: f32, d: f32, c: Color| {
-        el().absolute(x, y).size(d, d).radial_gradient([0.5, 0.5], d / 2.0, [(0.0, c.alpha(0.55)), (0.55, c.alpha(0.18)), (1.0, c.alpha(0.0))])
+        el().absolute(x, y).size(d, d).radial_gradient([0.5, 0.5], d / 2.0, [(0.0, c.alpha(0.55 * k)), (0.55, c.alpha(0.18 * k)), (1.0, c.alpha(0.0))])
     };
     el().absolute(0.0, 0.0)
         .w_full()
@@ -226,17 +211,11 @@ pub fn spacer() -> El {
     el().grow(1.0)
 }
 
-pub fn divider() -> El {
-    el().h(1.0).w_full().fill(INK().alpha(0.08))
-}
 
 pub fn pill(s: &str, bg: Color, fg: Color) -> El {
     row().h(22.0).px(9.0).center().radius(11.0).fill(bg).border(1.5, INK()).child(text(s).font(mono(10.5, 650.0)).color(fg))
 }
 
-pub fn stack() -> El {
-    col()
-}
 
 macro_rules! lucide {
     ($name:ident, $id:literal, $body:literal) => {
@@ -261,12 +240,10 @@ pub mod ic {
     lucide!(GEAR, "settings", r#"<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>"#);
     lucide!(CLIP, "paperclip", r#"<path d="m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485l8.379-8.551"/>"#);
     lucide!(SEND, "send", r#"<path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/>"#);
-    lucide!(HASH, "hash", r#"<line x1="4" x2="20" y1="9" y2="9"/><line x1="4" x2="20" y1="15" y2="15"/><line x1="10" x2="8" y1="3" y2="21"/><line x1="16" x2="14" y1="3" y2="21"/>"#);
     lucide!(VOLUME, "volume-2", r#"<path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.364 18.364a9 9 0 0 0 0-12.728"/>"#);
     lucide!(X, "x", r#"<path d="M18 6 6 18"/><path d="m6 6 12 12"/>"#);
     lucide!(FILE, "file", r#"<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>"#);
-    lucide!(EXPAND, "maximize-2", r#"<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" x2="14" y1="3" y2="10"/><line x1="3" x2="10" y1="21" y2="14"/>"#);
     lucide!(CHAT, "message-square", r#"<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>"#);
+    lucide!(CHEVRON, "chevron-down", r#"<path d="m6 9 6 6 6-6"/>"#);
     lucide!(CHECK, "check", r#"<path d="M20 6 9 17l-5-5"/>"#);
-    lucide!(LOGOUT, "log-out", r#"<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/>"#);
 }

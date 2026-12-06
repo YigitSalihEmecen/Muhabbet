@@ -117,36 +117,7 @@ fn login(s: &State) -> El {
 // ---------- main shell ----------
 
 fn shell(s: &State) -> El {
-    row().key("shell").w_full().h_full().padding(12.0).gap(12.0).child(sidebar(s)).child(center(s)).child(voice_panel(s)).transition(Transition::opacity())
-}
-
-fn sidebar(s: &State) -> El {
-    let me = s.me.clone();
-    let me_card = me.map(|u| {
-        row().key("me")
-            .w_full()
-            .padding(10.0)
-            .gap(10.0)
-            .center_y()
-            .radius(14.0)
-            .fill(IVORY().alpha(0.75))
-            .border(2.0, INK())
-            .box_shadow(hard(3.0))
-            .child(avatar(&u.name, hexc(&u.color), 34.0, false))
-            .child(
-                col().grow(1.0).shrink().gap(1.0)
-                    .child(text(u.name.clone()).font(font(14.0, 700.0)).color(INK()).truncate())
-                    .child(row().gap(5.0).center_y().child(el().size(7.0, 7.0).radius(3.5).fill(OLIVE())).child(text("online").font(mono(10.0, 600.0)).color(MUTED()))),
-            )
-            .child(icon_button("open-settings", "Settings", &ic::GEAR).on_press(|s: &mut State| s.modal = Modal::Settings))
-            .child(icon_button("logout", "Sign out", &ic::LOGOUT).on_press_tx(crate::logout))
-    });
-    glass(col().key("sidebar").w(236.0).h_full().padding(14.0).pt(54.0).gap(16.0), 22.0)
-        .child(el().absolute(0.0, 0.0).w_full().h(50.0).window_drag())
-        .child(row().gap(10.0).center_y().px(4.0).child(logo(30.0)).child(text("muhabbet.").font(serif(24.0, 650.0)).color(INK())))
-        .child(spacer())
-        .child(online_list(s))
-        .children(me_card)
+    el().key("shell").w_full().h_full().padding(12.0).child(center(s)).child(bar(s)).transition(Transition::opacity())
 }
 
 fn icon_button(key: &str, label: &str, i: &'static rune::Icon) -> El {
@@ -154,42 +125,28 @@ fn icon_button(key: &str, label: &str, i: &'static rune::Icon) -> El {
         .hover_fill(INK().alpha(0.08)).press_scale(0.9).press_motion(SNAP, POP).child(icon(i, 16.0).color(INK()))
 }
 
-fn online_list(s: &State) -> El {
-    let people = s.online.iter().take(8).map(|u| {
-        row().key(format!("on-{}", u.id)).gap(8.0).center_y().px(10.0).h(26.0)
-            .child(el().size(8.0, 8.0).radius(4.0).fill(hexc(&u.color)).border(1.5, INK()))
-            .child(text(u.name.clone()).font(font(13.0, 500.0)).color(INK()).truncate())
-            .transition(Transition::offset(-8.0, 0.0))
-    });
-    col().gap(2.0).child(label_caps(&format!("Online — {}", s.online.len())).px(10.0).pb(4.0)).children(people)
-}
-
 // ---------- center: chat or stage ----------
 
 fn center(s: &State) -> El {
-    let ch = s.channels.iter().find(|c| c.id == s.current);
-    let name = ch.map(|c| c.name.clone()).unwrap_or_default();
-    let panel = slab(col().key("center").grow(1.0).shrink().h_full().min_h(0.0).clip_rounded(20.0), 20.0, 4.0);
+    let panel = slab(col().key("center").w_full().h_full().min_h(0.0).clip_rounded(20.0), 20.0, 4.0);
     if let Some(k) = &s.stage {
         if let Some(t) = s.call.tiles.iter().find(|t| &t.key == k) {
             return panel.child(stage(s, t));
         }
     }
-    let header = row().key("chat-head").w_full().h(64.0).px(22.0).gap(10.0).center_y().border_sides([0.0, 0.0, 2.0, 0.0], INK()).window_drag()
-        .child(icon(&ic::HASH, 20.0).color(MUTED()))
-        .child(text(name).font(serif(23.0, 650.0)).color(INK()))
+    let header = row().key("chat-head").w_full().h(52.0).pl(84.0).pr(22.0).gap(10.0).center_y().window_drag()
         .child(spacer())
-        .children((!s.call.tiles.is_empty()).then(|| {
-            button("to-stage", "Watch call", Tone::Paper).h(34.0).on_press(|s: &mut State| s.stage = s.call.tiles.first().map(|t| t.key.clone()))
-        }));
+        .child(text("muhabbet.").font(serif(17.0, 650.0)).color(MUTED()))
+        .child(spacer())
+        .child(el().w(62.0));
     let list = s.messages.get(&s.current);
-    let mut feed = col().key("feed").w_full().px(22.0).py(18.0).gap(2.0);
+    let mut feed = col().key("feed").w_full().max_w(940.0).px(28.0).pt(8.0).pb(BAR_ROOM).gap(2.0);
     match list {
         None => feed = feed.child(text("Loading…").font(font(14.0, 500.0)).color(FAINT())),
         Some(v) if v.is_empty() => {
             feed = feed.child(col().w_full().py(60.0).center().gap(8.0)
                 .child(text("Quiet in here.").font(serif(26.0, 600.0)).color(INK()))
-                .child(text("Say something, drop a file or paste a link.").font(font(14.0, 450.0)).color(MUTED())))
+                .child(text("Say something, drop a file or paste a link below.").font(font(14.0, 450.0)).color(MUTED())))
         }
         Some(v) => {
             let mut prev: Option<&Message> = None;
@@ -200,7 +157,7 @@ fn center(s: &State) -> El {
             }
         }
     }
-    let messages = col().key("messages").w_full().grow(1.0).shrink().min_h(0.0).scroll(ScrollSpec { stick_bottom: true }).scroll_edge_fade(18.0).child(feed);
+    let messages = col().key("messages").w_full().grow(1.0).shrink().min_h(0.0).items_center().scroll(ScrollSpec { stick_bottom: true }).scroll_edge_fade(18.0).child(feed);
     let drop = s.drop_hover.then(|| {
         col().key("drop").absolute(10.0, 10.0).pin(Some(10.0), Some(10.0), Some(10.0), Some(10.0)).radius(16.0).center().gap(6.0)
             .fill(INK().alpha(0.06)).border(2.5, INK()).border_dash(10.0, 6.0)
@@ -215,7 +172,6 @@ fn center(s: &State) -> El {
         .on_drop_hover(|s: &mut State, over: bool, _: &mut Tx| s.drop_hover = over)
         .child(header)
         .child(messages)
-        .child(composer(s))
         .children(drop)
 }
 
@@ -308,11 +264,11 @@ fn size_label(n: u64) -> String {
     }
 }
 
-fn composer(s: &State) -> El {
+fn chips(s: &State) -> Option<El> {
     let chips = s.uploads.iter().map(|u| {
         let (label, color) = match &u.state {
-            UploadState::Sending => ("uploading", SKY()),
-            UploadState::Done(_) => ("ready", OLIVE()),
+            UploadState::Sending => ("uploading", FAINT()),
+            UploadState::Done(_) => ("ready", INK()),
             UploadState::Failed(_) => ("failed", RED()),
         };
         let id = u.id;
@@ -323,18 +279,21 @@ fn composer(s: &State) -> El {
             .child(icon_button(&format!("up-x-{id}"), "Remove", &ic::X).size(22.0, 22.0).on_press(move |s: &mut State| s.uploads.retain(|u| u.id != id)))
             .transition(Transition::scale(0.9))
     });
-    let name = s.channels.iter().find(|c| c.id == s.current).map(|c| c.name.clone()).unwrap_or_default();
+    (!s.uploads.is_empty()).then(|| row().key("chips").gap(8.0).flex_wrap().children(chips))
+}
+
+fn composer(s: &State) -> El {
+    let ink = rgb(0x111111);
     let input = text_input(&s.draft, font(15.0, 450.0))
         .key("composer")
         .label("Message")
-        .placeholder(format!("Message #{name}"), FAINT())
-        .color(INK())
+        .placeholder("Message everyone…", ink.alpha(0.45))
+        .color(ink)
         .grow(1.0)
         .shrink()
-        .h(46.0)
         .on_edit(|s: &mut State| &mut s.draft)
         .on_submit(crate::send_message);
-    let attach = icon_button("attach", "Attach files", &ic::CLIP).size(36.0, 36.0).on_press_tx(|_: &mut State, tx| {
+    let attach = key_button("attach", "Attach files", &ic::CLIP, false, false).on_press_tx(|_: &mut State, tx| {
         tx.open_files(FileDialogOptions { title: "Attach files".into(), ..Default::default() }, |s: &mut State, r, _| {
             if let Ok(Some(paths)) = r {
                 crate::upload(s, paths);
@@ -342,12 +301,12 @@ fn composer(s: &State) -> El {
         });
     });
     let ready = !s.draft.text.trim().is_empty() || s.uploads.iter().any(|u| matches!(u.state, UploadState::Done(_)));
-    let send = el().key("send").role("button").label("Send").focusable(true).hit().size(36.0, 36.0).radius(10.0).center()
-        .fill(if ready { CLAY() } else { PAPER() }).border(2.0, INK()).box_shadow(hard(if ready { 2.0 } else { 0.0 })).press_offset(2.0, 2.0)
-        .press_motion(SNAP, POP).motion(SNAP).child(icon(&ic::SEND, 16.0).color(INK())).on_press_tx(crate::send_message);
-    col().key("composer-wrap").w_full().px(18.0).pb(18.0).pt(6.0).gap(8.0)
-        .children((!s.uploads.is_empty()).then(|| row().key("chips").gap(8.0).flex_wrap().children(chips)))
-        .child(row().key("composer-box").w_full().pl(6.0).pr(6.0).gap(6.0).center_y().radius(14.0).fill(WHITE()).border(2.0, INK()).box_shadow(hard(3.0)).child(attach).child(input).child(send))
+    let send = key_button("send", "Send", &ic::SEND, ready, false).on_press_tx(crate::send_message);
+    row().key("composer-box").grow(1.0).shrink().min_w(220.0).h(52.0).pl(4.0).pr(4.0).gap(6.0).center_y().radius(26.0)
+        .fill(rgb(0xFAFAFA))
+        .border(1.0, ink.alpha(0.35))
+        .box_shadow(Shadow { x: 0.0, y: 2.0, blur: 5.0, spread: 0.0, color: rgb(0).alpha(0.28), inset: true })
+        .child(attach).child(input).child(send)
 }
 
 // ---------- stage ----------
@@ -391,122 +350,76 @@ fn tile(s: &State, t: &crate::call::Tile, w: f32, h: f32) -> El {
         .transition(Transition::scale(0.92))
 }
 
-// ---------- voice ----------
+// ---------- floating bar ----------
 
-fn member(s: &State, m: &VoiceMember) -> El {
+pub const BAR_ROOM: f32 = 120.0;
+
+fn face(s: &State, m: &VoiceMember) -> El {
     let speaking = !m.bot && s.call.speaking.contains(&format!("u{}", m.user_id));
-    let mut flags = row().gap(4.0).center_y();
-    let flag = |i: &'static rune::Icon, c| icon(i, 13.0).color(c);
-    if m.bot {
-        flags = flags.child(pill("BOT", CLAY(), INK()));
-    }
-    if m.screen {
-        flags = flags.child(flag(&ic::SCREEN, CLAY_DEEP()));
-    }
-    if m.video {
-        flags = flags.child(flag(&ic::VIDEO, SKY()));
-    }
-    if m.deafened {
-        flags = flags.child(flag(&ic::DEAF, RED()));
-    } else if m.muted {
-        flags = flags.child(flag(&ic::MIC_OFF, RED()));
-    }
-    let who = if m.bot { icon(&ic::MUSIC, 14.0).color(INK()) } else { text(m.name.clone()).font(font(13.5, if speaking { 700.0 } else { 520.0 })).color(INK()).truncate() };
-    let face = if m.bot {
-        el().size(24.0, 24.0).radius(12.0).center().fill(CLAY()).border(1.5, INK()).child(icon(&ic::MUSIC, 12.0).color(INK()))
+    let ink = rgb(0x111111);
+    let f = if m.bot {
+        el().size(30.0, 30.0).radius(15.0).center().fill(ink).child(icon(&ic::MUSIC, 14.0).color(rgb(0xFFFFFF)))
     } else {
-        avatar(&m.name, hexc(&m.color), 24.0, speaking)
+        let initial: String = m.name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+        el().size(30.0, 30.0).radius(15.0).center().fill(rgb(0xFFFFFF).alpha(0.9)).border(if speaking { 2.5 } else { 1.0 }, ink.alpha(if speaking { 1.0 } else { 0.4 }))
+            .box_shadow(Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: if speaking { 3.0 } else { 0.0 }, color: ink.alpha(0.25), inset: false })
+            .motion(POP)
+            .child(text(initial).font(font(13.0, 750.0)).color(ink))
     };
-    row().key(format!("vm-{}", m.user_id)).h(32.0).pl(30.0).pr(8.0).gap(8.0).center_y()
-        .child(face)
-        .child(if m.bot { text("music-bot").font(mono(12.0, 650.0)).color(INK()) } else { who })
-        .child(spacer())
-        .child(flags)
-        .transition(Transition::offset(-10.0, 0.0))
+    let muted = m.muted || m.deafened;
+    let tip = if m.bot { "music-bot".to_owned() } else { format!("{}{}", m.name, if muted { " (muted)" } else { "" }) };
+    el().key(format!("face-{}-{}", m.user_id, m.bot)).help(tip).child(f)
+        .children(muted.then(|| el().absolute(19.0, 19.0).size(13.0, 13.0).radius(6.5).center().fill(rgb(0xB8473C)).child(icon(&ic::MIC_OFF, 8.0).color(rgb(0xFFFFFF)))))
+        .transition(Transition::scale(0.6))
 }
 
-fn room(s: &State, c: &api::Channel) -> El {
-    let members = s.voice.get(&c.id).cloned().unwrap_or_default();
-    let here = s.call.channel == Some(c.id);
-    let joining = s.call.joining == Some(c.id);
-    let id = c.id;
-    let count = members.iter().filter(|m| !m.bot).count();
-    let head = row().key(format!("room-{id}"))
-        .role("button")
-        .label(format!("Join {}", c.name))
-        .focusable(true)
-        .hit()
-        .w_full()
-        .h(46.0)
-        .px(12.0)
-        .gap(10.0)
-        .center_y()
-        .radius(12.0)
-        .fill(if here { CLAY() } else { IVORY().alpha(0.7) })
-        .border(2.0, INK())
-        .box_shadow(hard(if here { 0.0 } else { 3.0 }))
-        .offset(if here { 3.0 } else { 0.0 }, if here { 3.0 } else { 0.0 })
-        .hover_brightness(1.03)
-        .press_offset(3.0, 3.0)
-        .press_motion(SNAP, POP)
-        .motion(POP)
-        .child(icon(&ic::VOLUME, 17.0).color(INK()))
-        .child(text(c.name.clone()).font(font(14.5, 700.0)).color(INK()))
-        .child(spacer())
-        .child(if joining {
-            pill("JOINING", IVORY(), INK())
-        } else if here {
-            pill("LIVE", INK(), IVORY())
-        } else if count > 0 {
-            pill(&format!("{count}"), IVORY(), INK())
-        } else {
-            text("join").font(mono(10.5, 650.0)).color(MUTED())
-        })
-        .on_press_tx(move |s: &mut State, tx| crate::join(s, id, tx));
-    col().key(format!("room-wrap-{id}")).w_full().gap(2.0).child(head).child(col().w_full().pt(4.0).children(members.iter().map(|m| member(s, m))))
-}
-
-fn voice_panel(s: &State) -> El {
-    let rooms = s.channels.iter().filter(|c| c.kind == "voice").map(|c| room(s, c));
-    let tiles = s.call.tiles.iter().map(|t| tile(s, t, 128.0, 76.0));
-    let grid = (!s.call.tiles.is_empty()).then(|| {
-        col().key("tiles").w_full().gap(8.0)
-            .child(row().center_y().child(label_caps("On camera & screen")).child(spacer()).child(icon_button("stage-open", "Expand", &ic::EXPAND).on_press(|s: &mut State| s.stage = s.call.tiles.first().map(|t| t.key.clone()))))
-            .child(row().key("tile-grid").w_full().gap(8.0).flex_wrap().children(tiles))
-            .transition(Transition::offset(0.0, 12.0))
-    });
-    glass(col().key("voice").w(300.0).h_full().padding(14.0).pt(18.0).gap(14.0), 22.0)
-        .child(el().absolute(0.0, 0.0).w_full().h(14.0).window_drag())
-        .child(row().center_y().px(4.0).child(label_caps("Voice")).child(spacer()).children(s.call.channel.map(|_| pill(&format!("{} IN CALL", s.voice.get(&s.call.channel.unwrap_or(0)).map_or(0, |v| v.iter().filter(|m| !m.bot).count())), INK(), IVORY()))))
-        .child(col().key("rooms").w_full().gap(12.0).grow(1.0).shrink().min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).children(rooms))
-        .children(grid)
-        .children(s.call.channel.map(|ch| dock(s, ch)))
-}
-
-fn dock(s: &State, ch: i64) -> El {
+fn bar(s: &State) -> El {
     let c = &s.call;
-    let name = s.channels.iter().find(|x| x.id == ch).map(|x| x.name.clone()).unwrap_or_default();
-    let status = ui::engraved;
-    let screen_on = c.screen.is_some();
-    let music_on = c.music.is_some();
-    ui::chrome(col().key("dock").w_full().padding(12.0).gap(10.0), 18.0)
-        .child(chrome_fill(18.0))
-        .child(row().w_full().center_y().gap(8.0)
-            .child(el().size(9.0, 9.0).radius(4.5).fill(rgb(0x111111)).box_shadow(Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 2.5, color: rgb(0xFFFFFF).alpha(0.6), inset: false }))
-            .child(text("Connected").font(font(13.0, 750.0)).color(rgb(0x111111)))
-            .child(text(format!("· {name}")).font(font(13.0, 500.0)).color(rgb(0x111111).alpha(0.7)).truncate()))
-        .children(c.screen.clone().map(|l| status(format!("SCREEN {l}"), rgb(0x111111))))
-        .children(c.music.clone().map(|l| status(format!("MUSIC-BOT · {l}"), rgb(0x111111))))
-        .child(row().w_full().gap(6.0).center_y()
-            .child(round("dock-mic", if c.muted { "Unmute" } else { "Mute" }, if c.muted || c.deafened { &ic::MIC_OFF } else { &ic::MIC }, c.muted || c.deafened, false).on_press(|s: &mut State| crate::toggle_mute(s)))
-            .child(round("dock-deaf", if c.deafened { "Undeafen" } else { "Deafen" }, if c.deafened { &ic::DEAF } else { &ic::HEADPHONES }, c.deafened, false).on_press(|s: &mut State| crate::toggle_deafen(s)))
-            .child(round("dock-cam", if c.camera { "Stop camera" } else { "Camera" }, &ic::VIDEO, c.camera, false).on_press(|s: &mut State| crate::call::send(crate::call::Cmd::Camera(!s.call.camera))))
-            .child(round("dock-screen", if screen_on { "Stop sharing" } else { "Share screen" }, &ic::SCREEN, screen_on, false).on_press(|s: &mut State| crate::open_screen_picker(s)))
-            .child(round("dock-music", if music_on { "Stop music" } else { "Share music" }, &ic::MUSIC, music_on, false).on_press(|s: &mut State| crate::open_music_picker(s)))
-            .child(spacer())
-            .child(round("dock-leave", "Leave call", &ic::LEAVE, false, true).on_press(|s: &mut State| crate::leave_call(s))))
-        .transition(Transition::offset(0.0, 24.0))
-        .motion(POP)
+    let ink = rgb(0x111111);
+    let room = s.channels.iter().find(|c| c.kind == "voice").map(|c| c.id);
+    let members = room.and_then(|id| s.voice.get(&id)).cloned().unwrap_or_default();
+    let faces = row().key("faces").gap(4.0).center_y().children(members.iter().take(6).map(|m| face(s, m)))
+        .children((members.len() > 6).then(|| text(format!("+{}", members.len() - 6)).font(mono(11.0, 700.0)).color(ink)));
+    let groove = || el().w(1.5).h(30.0).radius(1.0).fill(ink.alpha(0.22)).border_sides([0.0, 1.0, 0.0, 0.0], rgb(0xFFFFFF).alpha(0.6));
+    let keys = match (c.channel, room) {
+        (Some(_), _) => {
+            let screen_on = c.screen.is_some();
+            let music_on = c.music.is_some();
+            row().key("call-keys").gap(6.0).center_y()
+                .child(key_button("k-mic", if c.muted { "Unmute" } else { "Mute" }, if c.muted || c.deafened { &ic::MIC_OFF } else { &ic::MIC }, c.muted || c.deafened, false).on_press(|s: &mut State| crate::toggle_mute(s)))
+                .child(key_button("k-deaf", if c.deafened { "Undeafen" } else { "Deafen" }, if c.deafened { &ic::DEAF } else { &ic::HEADPHONES }, c.deafened, false).on_press(|s: &mut State| crate::toggle_deafen(s)))
+                .child(key_button("k-cam", if c.camera { "Stop camera" } else { "Camera" }, &ic::VIDEO, c.camera, false).on_press(|s: &mut State| crate::call::send(crate::call::Cmd::Camera(!s.call.camera))))
+                .child(key_button("k-screen", &c.screen.as_ref().map_or("Share screen".to_owned(), |l| format!("Stop sharing · {l}")), &ic::SCREEN, screen_on, false).on_press(|s: &mut State| crate::open_screen_picker(s)))
+                .child(key_button("k-music", &c.music.as_ref().map_or("Share music".to_owned(), |l| format!("Stop music · {l}")), &ic::MUSIC, music_on, false).on_press(|s: &mut State| crate::open_music_picker(s)))
+                .child(key_button("k-leave", "Leave call", &ic::LEAVE, false, true).on_press(|s: &mut State| crate::leave_call(s)))
+                .transition(Transition::offset(12.0, 0.0))
+        }
+        (None, Some(id)) => {
+            let joining = c.joining.is_some();
+            row().key("join").role("button").label("Join voice").focusable(true).hit().h(44.0).px(16.0).gap(8.0).center_y().radius(22.0)
+                .fill(ink).box_shadow(Shadow { x: 0.0, y: 1.0, blur: 0.0, spread: 0.0, color: rgb(0xFFFFFF).alpha(0.7), inset: false })
+                .hover_brightness(1.25).press_scale(0.95).press_motion(SNAP, POP)
+                .child(icon(&ic::VOLUME, 17.0).color(rgb(0xFFFFFF)))
+                .child(text(if joining { "Joining…" } else { "Join voice" }).font(font(14.0, 700.0)).color(rgb(0xFFFFFF)))
+                .on_press_tx(move |s: &mut State, tx| crate::join(s, id, tx))
+                .transition(Transition::offset(-12.0, 0.0))
+        }
+        _ => el(),
+    };
+    let tiles = (!s.call.tiles.is_empty() && s.stage.is_none()).then(|| {
+        row().key("tiles").gap(8.0).children(s.call.tiles.iter().map(|t| tile(s, t, 152.0, 90.0))).transition(Transition::offset(0.0, 14.0))
+    });
+    let strip = ui::chrome(row().key("bar").w_full().max_w(940.0).h(68.0).px(8.0).gap(10.0).center_y(), 34.0)
+        .child(chrome_fill(34.0))
+        .child(composer(s))
+        .child(groove())
+        .children((!members.is_empty()).then(|| faces))
+        .child(keys)
+        .child(groove())
+        .child(key_button("k-settings", "Settings", &ic::GEAR, false, false).on_press(|s: &mut State| s.modal = Modal::Settings));
+    col().key("bar-wrap").pin(Some(40.0), None, Some(40.0), Some(34.0)).gap(10.0).items_center()
+        .child(row().w_full().max_w(940.0).gap(10.0).children(chips(s)).child(spacer()).children(tiles))
+        .child(strip)
 }
 
 // ---------- modals ----------
@@ -549,27 +462,39 @@ fn choice(key: String, label: &str, sub: Option<&str>, on: bool, i: Option<&'sta
         .children(on.then(|| icon(&ic::CHECK, 16.0).color(IVORY())))
 }
 
+fn dropdown(s: &State, key: &'static str, label: &str, i: &'static rune::Icon, items: &[(String, String)], current: Option<&String>, pick: fn(&mut State, String)) -> El {
+    let open = s.menu == Some(key);
+    let selected = current.and_then(|c| items.iter().find(|(id, _)| id == c)).or(items.first());
+    let name = selected.map_or("None found".to_owned(), |(_, n)| n.clone());
+    let head = row().key(format!("{key}-head")).role("button").label(label).focusable(true).hit().w_full().h(44.0).px(12.0).gap(10.0).center_y().radius(11.0)
+        .fill(IVORY()).border(2.0, INK()).box_shadow(hard(if open { 0.0 } else { 3.0 })).offset(if open { 3.0 } else { 0.0 }, if open { 3.0 } else { 0.0 })
+        .press_motion(SNAP, POP).motion(SNAP)
+        .child(icon(i, 16.0).color(INK()))
+        .child(text(name).font(font(13.5, 650.0)).color(INK()).grow(1.0).shrink().truncate())
+        .child(icon(&ic::CHEVRON, 16.0).color(MUTED()).rotate(if open { std::f32::consts::PI } else { 0.0 }).motion(SNAP))
+        .on_press(move |s: &mut State| s.menu = if s.menu == Some(key) { None } else { Some(key) });
+    let list = open.then(|| {
+        let sel = selected.map(|(id, _)| id.clone());
+        col().key(format!("{key}-list")).w_full().padding(4.0).gap(2.0).radius(11.0).fill(IVORY()).border(2.0, INK())
+            .children(items.iter().map(|(id, n)| {
+                let on = sel.as_ref() == Some(id);
+                let id2 = id.clone();
+                row().key(format!("{key}-{id}")).role("radio").checked(on).focusable(true).hit().w_full().h(36.0).px(10.0).gap(8.0).center_y().radius(8.0)
+                    .fill(if on { INK() } else { INK().alpha(0.0) }).hover_fill(if on { INK() } else { INK().alpha(0.06) }).motion(SNAP)
+                    .child(text(n.clone()).font(font(13.0, if on { 650.0 } else { 500.0 })).color(if on { IVORY() } else { INK() }).grow(1.0).shrink().truncate())
+                    .children(on.then(|| icon(&ic::CHECK, 14.0).color(IVORY())))
+                    .on_press(move |s: &mut State| {
+                        pick(s, id2.clone());
+                        s.menu = None;
+                    })
+            }))
+            .transition(Transition::offset(0.0, -8.0))
+    });
+    col().key(key).w_full().gap(6.0).child(label_caps(label)).child(head).children(list)
+}
+
 fn settings(s: &State) -> El {
-    let mics = s.mics.iter().map(|(id, name)| {
-        let id2 = id.clone();
-        let on = s.cfg.mic.as_deref() == Some(id) || (s.cfg.mic.is_none() && Some(id) == s.mics.first().map(|m| &m.0));
-        choice(format!("mic-{id}"), name, None, on, Some(&ic::MIC)).on_press(move |s: &mut State| {
-            s.cfg.mic = Some(id2.clone());
-            s.cfg.save();
-            crate::call::send(crate::call::Cmd::Mic(id2.clone()));
-        })
-    });
-    let speakers = s.speakers.iter().map(|(id, name)| {
-        let id2 = id.clone();
-        let on = s.cfg.speaker.as_deref() == Some(id) || (s.cfg.speaker.is_none() && Some(id) == s.speakers.first().map(|m| &m.0));
-        choice(format!("spk-{id}"), name, None, on, Some(&ic::VOLUME)).on_press(move |s: &mut State| {
-            s.cfg.speaker = Some(id2.clone());
-            s.cfg.save();
-            crate::call::send(crate::call::Cmd::Speaker(id2.clone()));
-        })
-    });
-    let empty = |what: &str| text(format!("No {what} found yet.")).font(font(13.0, 450.0)).color(FAINT());
-    sheet("settings", "Settings", "Appearance, and what you talk into and listen through.", 480.0)
+    sheet("settings", "Settings", "Appearance, and what you talk into and listen through.", 440.0)
         .child(col().key("settings-body").w_full().gap(18.0)
             .child(col().gap(8.0).child(label_caps("Appearance")).child(segmented("theme", ["Light".to_owned(), "Dark".to_owned()], s.cfg.dark as usize, |s, i| {
                 s.cfg.dark = i == 1;
@@ -577,8 +502,20 @@ fn settings(s: &State) -> El {
                 s.cfg.save();
                 s.shimmer();
             })))
-            .child(col().gap(8.0).child(label_caps("Microphone")).children(mics).children(s.mics.is_empty().then(|| empty("microphones"))))
-            .child(col().gap(8.0).child(label_caps("Speaker")).children(speakers).children(s.speakers.is_empty().then(|| empty("speakers")))))
+            .child(dropdown(s, "mic", "Microphone", &ic::MIC, &s.mics, s.cfg.mic.as_ref(), |s, id| {
+                s.cfg.mic = Some(id.clone());
+                s.cfg.save();
+                crate::call::send(crate::call::Cmd::Mic(id));
+            }))
+            .child(dropdown(s, "spk", "Speaker", &ic::VOLUME, &s.speakers, s.cfg.speaker.as_ref(), |s, id| {
+                s.cfg.speaker = Some(id.clone());
+                s.cfg.save();
+                crate::call::send(crate::call::Cmd::Speaker(id));
+            }))
+            .child(row().w_full().pt(4.0).child(spacer()).child(button("logout", "Sign out", Tone::Paper).h(36.0).on_press_tx(|s: &mut State, tx| {
+                s.modal = Modal::None;
+                crate::logout(s, tx);
+            }))))
 }
 
 fn segmented<const N: usize>(key: &str, labels: [String; N], at: usize, set: fn(&mut State, usize)) -> El {

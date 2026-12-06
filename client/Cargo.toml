@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "7619fbded72a0f3d456662fe2c94f49c06ad8715", features = ["native-file-dialog"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "7619fbded72a0f3d456662fe2c94f49c06ad8715", features = ["native-file-dialog", "tooling"] }
 rune-fx = { git = "https://github.com/anomalyco/rune", rev = "7619fbded72a0f3d456662fe2c94f49c06ad8715" }
 wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "metal"] }
 livekit = { version = "0.12.2" }

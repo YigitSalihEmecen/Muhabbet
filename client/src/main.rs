@@ -132,6 +132,7 @@ pub struct State {
     pub call: CallUi,
     pub stage: Option<String>,
     pub modal: Modal,
+    pub menu: Option<&'static str>,
     pub sources: Result<Vec<capture::Source>, String>,
     pub apps: Result<Vec<capture::AudioApp>, String>,
     pub pick: Option<usize>,
@@ -179,6 +180,7 @@ impl State {
             call: CallUi::default(),
             stage: None,
             modal: Modal::None,
+            menu: None,
             sources: Ok(vec![]),
             apps: Ok(vec![]),
             pick: None,
@@ -632,5 +634,11 @@ fn main() {
     call::start(move |r| report_handle.update(move |s, tx| on_call(s, r, tx)));
     let boot = app.handle();
     boot.update(|s, _| restore(s));
-    app.init(move || State::new(handle)).run();
+    app.init(move || State::new(handle))
+        .settle_ready(Duration::from_secs(10), |s| match s.screen {
+            Screen::Boot => false,
+            Screen::Login => true,
+            Screen::Main => s.messages.contains_key(&s.current),
+        })
+        .run();
 }
