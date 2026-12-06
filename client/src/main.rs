@@ -515,10 +515,27 @@ pub fn open_screen_picker(s: &mut State) {
     s.modal = Modal::Screen;
     s.pick = None;
     s.sources = Ok(vec![]);
-    s.spawn(async { tokio::task::spawn_blocking(capture::sources).await.unwrap_or_else(|e| Err(e.to_string())) }, |s, r, _| {
+    s.spawn(async {
+        tokio::task::spawn_blocking(|| {
+            if !capture::screen_access() {
+                capture::request_screen_access();
+            }
+            capture::sources()
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+    }, |s, r, _| {
         s.pick = r.as_ref().ok().filter(|v| !v.is_empty()).map(|_| 0);
         s.sources = r;
     });
+}
+
+/// Restarts the app bundle; macOS applies a new screen-recording grant only to a fresh process.
+pub fn relaunch() {
+    if let Some(app) = std::env::current_exe().ok().and_then(|p| p.ancestors().nth(3).map(|a| a.to_path_buf())) {
+        let _ = std::process::Command::new("/bin/sh").arg("-c").arg("sleep 0.6; open \"$0\"").arg(app).spawn();
+    }
+    std::process::exit(0);
 }
 
 pub fn start_screen(s: &mut State) {
@@ -622,6 +639,12 @@ fn setup(s: &mut State, waker: Waker) {
 }
 
 fn main() {
+    if std::env::args().any(|a| a == "--diag-screen") {
+        let report = capture::diagnose();
+        let _ = std::fs::write(std::env::temp_dir().join("muhabbet-diag.txt"), &report);
+        print!("{report}");
+        return;
+    }
     rune::prewarm_gpu();
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).try_init();
     let spec = AppSpec { min_size: Some((980.0, 640.0)), setup: Some(setup), ..AppSpec::new("Muhabbet", (1280.0, 820.0), || unreachable!(), views::view) };

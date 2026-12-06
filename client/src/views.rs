@@ -531,10 +531,7 @@ fn segmented<const N: usize>(key: &str, labels: [String; N], at: usize, set: fn(
 
 fn screen_picker(s: &State) -> El {
     let list: El = match &s.sources {
-        Err(e) => col().gap(12.0).child(text(e.clone()).font(font(13.5, 550.0)).color(RED()).wrap().w_full())
-            .child(button("open-privacy", "Open Privacy settings", Tone::Paper).on_press_tx(|_: &mut State, tx| {
-                let _ = tx.open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture");
-            })),
+        Err(e) => permission_help(e),
         Ok(v) if v.is_empty() => text("Looking for screens and windows…").font(font(13.5, 500.0)).color(FAINT()),
         Ok(v) => col().gap(6.0).w_full().children(v.iter().enumerate().map(|(i, src)| {
             let sub = format!("{}{} × {}", if src.app.is_empty() { String::new() } else { format!("{} · ", src.app) }, src.size.0, src.size.1);
@@ -549,12 +546,23 @@ fn screen_picker(s: &State) -> El {
             .child(col().grow(1.0).gap(8.0).child(label_caps("Frame rate")).child(segmented("fps", FRAMERATES.map(|f| f.to_string()), s.cfg.fps, |s, i| s.cfg.fps = i))))
         .child(row().w_full().gap(10.0).child(spacer())
             .child(button("screen-cancel", "Cancel", Tone::Ghost).on_press(|s: &mut State| s.modal = Modal::None))
-            .child(button("screen-go", "Start sharing", Tone::Clay).disabled(s.pick.is_none()).on_press(|s: &mut State| crate::start_screen(s))))
+            .child(button("screen-go", "Start sharing", Tone::Clay).disabled(s.pick.is_none()).opacity(if s.pick.is_none() { 0.4 } else { 1.0 }).on_press(|s: &mut State| crate::start_screen(s))))
+}
+
+fn permission_help(e: &str) -> El {
+    col().key("perm").w_full().gap(12.0)
+        .child(text(e.to_owned()).font(font(13.5, 550.0)).color(RED()).wrap().w_full())
+        .child(text("If Muhabbet already looks switched on there, remove it with the − button, add it again, then reopen.").font(font(12.5, 450.0)).color(MUTED()).wrap().w_full())
+        .child(row().gap(10.0)
+            .child(button("open-privacy", "Open Privacy settings", Tone::Paper).on_press_tx(|_: &mut State, tx| {
+                let _ = tx.open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture");
+            }))
+            .child(button("relaunch", "Reopen Muhabbet", Tone::Paper).on_press(|_: &mut State| crate::relaunch())))
 }
 
 fn music_picker(s: &State) -> El {
     let list: El = match &s.apps {
-        Err(e) => text(e.clone()).font(font(13.5, 550.0)).color(RED()).wrap().w_full(),
+        Err(e) => permission_help(e),
         Ok(v) if v.is_empty() => text("Looking for apps…").font(font(13.5, 500.0)).color(FAINT()),
         Ok(v) => col().gap(6.0).w_full().children(v.iter().enumerate().map(|(i, a)| {
             choice(format!("app-{i}"), &a.name, None, s.pick == Some(i), Some(&ic::MUSIC)).on_press(move |s: &mut State| s.pick = Some(i))

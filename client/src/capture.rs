@@ -26,8 +26,62 @@ pub struct AudioApp {
     pub name: String,
 }
 
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
+}
+
+/// Whether macOS currently lets this process capture the screen.
+pub fn screen_access() -> bool {
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+/// Asks macOS for screen capture access, registering this exact build with the privacy list.
+pub fn request_screen_access() -> bool {
+    unsafe { CGRequestScreenCaptureAccess() }
+}
+
 fn content() -> Result<SCShareableContent, String> {
-    SCShareableContent::get().map_err(|_| "Screen Recording permission is needed (System Settings → Privacy & Security → Screen & System Audio Recording).".into())
+    SCShareableContent::get().map_err(|e| {
+        if screen_access() {
+            format!("Screen capture failed: {e:?}")
+        } else {
+            "Muhabbet isn't allowed to record the screen yet. Turn it on in System Settings → Privacy & Security → Screen & System Audio Recording, then reopen Muhabbet.".into()
+        }
+    })
+}
+
+/// `--diag-screen`: reports what screen capture sees from inside the app bundle.
+pub fn diagnose() -> String {
+    let mut out = format!("preflight={}\n", screen_access());
+    match SCShareableContent::get() {
+        Err(e) => out += &format!("shareable_content=Err({e:?})\n"),
+        Ok(c) => {
+            out += &format!("displays={} windows={} apps={}\n", c.displays().len(), c.windows().len(), c.applications().len());
+            match sources() {
+                Err(e) => out += &format!("sources=Err({e})\n"),
+                Ok(v) => {
+                    out += &format!("sources={}\n", v.len());
+                    if let Some(src) = v.first() {
+                        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                        let n2 = n.clone();
+                        match screen(src, 720, 30, Arc::new(move |_, _| {
+                            n2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        })) {
+                            Err(e) => out += &format!("capture=Err({e})\n"),
+                            Ok((stream, size)) => {
+                                std::thread::sleep(std::time::Duration::from_millis(1500));
+                                drop(stream);
+                                out += &format!("capture={}x{} frames={}\n", size.0, size.1, n.load(std::sync::atomic::Ordering::Relaxed));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn sources() -> Result<Vec<Source>, String> {
