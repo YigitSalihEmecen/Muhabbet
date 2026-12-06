@@ -461,29 +461,34 @@ async fn pump(track: RemoteVideoTrack, surface: NativeSurface) {
     let mut id = 0u64;
     while let Some(frame) = stream.next().await {
         id += 1;
-        let buf = &frame.buffer;
-        if let Some(native) = buf.as_native() {
-            let pb = native.get_cv_pixel_buffer();
-            if !pb.is_null() {
-                // SAFETY: the decoder hands over a complete, immutable pixel buffer.
-                if let Ok(b) = unsafe { rune::native_surface::macos::PixelBuffer::from_raw(pb) } {
-                    let _ = surface.push(b, id);
-                    continue;
-                }
+        // webrtc hands the decoded RTCCVPixelBuffer back autoreleased, and tokio threads have
+        // no pool of their own: without this every frame (and its IOSurface) lives forever.
+        objc2::rc::autoreleasepool(|_| show(&frame.buffer, &surface, id));
+    }
+}
+
+fn show(buf: &livekit::webrtc::video_frame::BoxVideoBuffer, surface: &NativeSurface, id: u64) {
+    if let Some(native) = buf.as_native() {
+        let pb = native.get_cv_pixel_buffer();
+        if !pb.is_null() {
+            // SAFETY: the decoder hands over a complete, immutable pixel buffer.
+            if let Ok(b) = unsafe { rune::native_surface::macos::PixelBuffer::from_raw(pb) } {
+                let _ = surface.push(b, id);
+                return;
             }
         }
-        let i420 = buf.to_i420();
-        let (w, h) = (i420.width(), i420.height());
-        if w < 2 || h < 2 {
-            continue;
-        }
-        let (w2, h2) = (w & !1, h & !1);
-        let (sy, su, sv) = i420.strides();
-        let (y, u, v) = i420.data();
-        let mut py = vec![0u8; (w2 * h2) as usize];
-        let mut puv = vec![0u8; (w2 * h2 / 2) as usize];
-        livekit::webrtc::native::yuv_helper::i420_to_nv12(y, sy, u, su, v, sv, &mut py, w2, &mut puv, w2, w2 as i32, h2 as i32);
-        let frame = ByteFrame { width: w2, height: h2, format: Format::Nv12Video, color: ColorInfo::default(), planes: [py, puv] };
-        let _ = surface.push_bytes(frame, id);
     }
+    let i420 = buf.to_i420();
+    let (w, h) = (i420.width(), i420.height());
+    if w < 2 || h < 2 {
+        return;
+    }
+    let (w2, h2) = (w & !1, h & !1);
+    let (sy, su, sv) = i420.strides();
+    let (y, u, v) = i420.data();
+    let mut py = vec![0u8; (w2 * h2) as usize];
+    let mut puv = vec![0u8; (w2 * h2 / 2) as usize];
+    livekit::webrtc::native::yuv_helper::i420_to_nv12(y, sy, u, su, v, sv, &mut py, w2, &mut puv, w2, w2 as i32, h2 as i32);
+    let frame = ByteFrame { width: w2, height: h2, format: Format::Nv12Video, color: ColorInfo::default(), planes: [py, puv] };
+    let _ = surface.push_bytes(frame, id);
 }

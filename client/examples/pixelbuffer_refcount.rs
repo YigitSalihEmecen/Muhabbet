@@ -32,6 +32,27 @@ async fn main() {
     std::thread::sleep(std::time::Duration::from_millis(300));
     let rc = unsafe { CFGetRetainCount(pb) };
     assert_eq!(rc, 1, "capture owner should hold the only reference after frames drop");
+
+    // Remote frames: reading the CVPixelBuffer back autoreleases webrtc's wrapper, so a pool
+    // must drain per frame on threads that have none (tokio workers, plain threads).
+    let addr = pb as usize;
+    let rc = std::thread::spawn(move || {
+        let pb = addr;
+        for _ in 0..200 {
+            objc2::rc::autoreleasepool(|_| {
+                let buffer = unsafe {
+                    CFRetain(pb as *mut c_void);
+                    NativeBuffer::from_cv_pixel_buffer(pb as *mut c_void)
+                };
+                assert!(!buffer.get_cv_pixel_buffer().is_null());
+            });
+        }
+        // Checked before the thread exits: a worker thread never does, so its implicit pool never drains.
+        unsafe { CFGetRetainCount(pb as *mut c_void) }
+    })
+    .join()
+    .unwrap();
+    assert_eq!(rc, 1, "decoded frames must not outlive their pool");
     unsafe { CFRelease(pb) };
-    println!("ok: 200 frames fed, retain count balanced ({rc})");
+    println!("ok: 200 frames fed and 200 read back, retain count balanced ({rc})");
 }
