@@ -256,10 +256,14 @@ fn init_db(db: &Connection) -> rusqlite::Result<Vec<Channel>> {
     db.execute_batch("pragma foreign_keys = on;")?;
     let n: i64 = db.query_row("select count(*) from channels", [], |r| r.get(0))?;
     if n == 0 {
-        for (name, kind) in [("general", "text"), ("media", "text"), ("Lounge", "voice"), ("Gaming", "voice")] {
+        for (name, kind) in [("chat", "text"), ("voice", "voice")] {
             db.execute("insert into channels (name, kind) values (?1, ?2)", params![name, kind])?;
         }
     }
+    db.execute_batch(
+        "delete from channels where id not in (select min(id) from channels group by kind);
+         update channels set name = case kind when 'text' then 'chat' else 'voice' end;",
+    )?;
     let mut st = db.prepare("select id, name, kind from channels order by id")?;
     let v = st.query_map([], |r| Ok(Channel { id: r.get(0)?, name: r.get(1)?, kind: r.get(2)? }))?.collect();
     v
