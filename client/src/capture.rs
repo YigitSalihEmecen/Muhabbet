@@ -26,6 +26,7 @@ pub struct Source {
 pub struct AudioApp {
     pub pid: i32,
     pub name: String,
+    pub bundle: String,
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -131,7 +132,7 @@ pub fn audio_apps() -> Result<Vec<AudioApp>, String> {
         .applications()
         .iter()
         .filter(|a| a.process_id() != me && !a.application_name().is_empty())
-        .map(|a| AudioApp { pid: a.process_id(), name: a.application_name() })
+        .map(|a| AudioApp { pid: a.process_id(), name: a.application_name(), bundle: a.bundle_identifier() })
         .collect();
     apps.sort_by_key(|a| (!a.name.to_lowercase().contains("spotify"), a.name.to_lowercase()));
     apps.dedup_by(|a, b| a.name == b.name);
@@ -213,8 +214,26 @@ pub fn screen(src: &Source, max_h: u32, fps: u32, on: FrameFn) -> Result<(Stream
     Ok((Stream(stream), size))
 }
 
-/// Captures only `pid`'s audio, 48 kHz stereo float.
-pub fn app_audio(pid: i32, on: AudioFn) -> Result<Stream, String> {
+/// Held only so dropping it stops the capture.
+#[allow(dead_code)]
+pub enum AppAudio {
+    Tap(tap::Tap),
+    Screen(Stream),
+}
+
+/// Captures only `app`'s audio as stereo float, returning the sample rate. Prefers a Core Audio
+/// process tap (no screen capture at all); falls back to ScreenCaptureKit before macOS 14.2.
+pub fn app_audio(app: &AudioApp, on: AudioFn) -> Result<(AppAudio, u32), String> {
+    match tap::Tap::start(app, on.clone()) {
+        Ok((t, rate)) => Ok((AppAudio::Tap(t), rate)),
+        Err(e) => {
+            log::warn!("process tap unavailable ({e}), falling back to ScreenCaptureKit");
+            Ok((AppAudio::Screen(sck_audio(app.pid, on)?), 48_000))
+        }
+    }
+}
+
+fn sck_audio(pid: i32, on: AudioFn) -> Result<Stream, String> {
     let c = content()?;
     let app = c.applications().into_iter().find(|a| a.process_id() == pid).ok_or("That app quit")?;
     let d = c.displays().into_iter().next().ok_or("No display")?;
@@ -238,6 +257,8 @@ pub fn app_audio(pid: i32, on: AudioFn) -> Result<Stream, String> {
 }
 
 pub use camera::Camera;
+
+mod tap;
 
 mod camera {
     use super::FrameFn;

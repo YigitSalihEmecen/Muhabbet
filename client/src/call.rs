@@ -156,7 +156,7 @@ struct Live {
     deaf: bool,
     camera: Option<(capture::Camera, LocalTrackPublication)>,
     screen: Option<(capture::Stream, LocalTrackPublication)>,
-    music: Option<(capture::Stream, Room)>,
+    music: Option<(capture::AppAudio, Room)>,
     remote: HashMap<String, (Tile, tokio::task::JoinHandle<()>)>,
     players: HashMap<String, (Arc<Player>, tokio::task::JoinHandle<()>)>,
     local: Vec<Tile>,
@@ -481,8 +481,18 @@ async fn handle(cmd: Cmd, live: &mut Option<Live>, events: &mut Option<mpsc::Unb
             let mut ro = RoomOptions::default();
             ro.auto_subscribe = false;
             let (bot, _rx) = Room::connect(&url, &token, ro).await.map_err(|e| format!("music-bot couldn't join: {e}"))?;
+            let (ftx, mut frx) = mpsc::channel::<Vec<i16>>(64);
+            let (stream, rate) = capture::app_audio(&app, Arc::new(move |left, right| {
+                let n = left.len().min(right.len());
+                let mut out = Vec::with_capacity(n * 2);
+                for i in 0..n {
+                    out.push((left[i].clamp(-1.0, 1.0) * 32767.0) as i16);
+                    out.push((right[i].clamp(-1.0, 1.0) * 32767.0) as i16);
+                }
+                let _ = ftx.try_send(out);
+            }))?;
             let off = AudioSourceOptions { echo_cancellation: false, noise_suppression: false, auto_gain_control: false };
-            let source = NativeAudioSource::new(off, 48_000, 2, 200);
+            let source = NativeAudioSource::new(off, rate, 2, 200);
             let track = LocalAudioTrack::create_audio_track("music", RtcAudioSource::Native(source.clone()));
             let opts = TrackPublishOptions {
                 source: TrackSource::ScreenshareAudio,
@@ -492,29 +502,20 @@ async fn handle(cmd: Cmd, live: &mut Option<Live>, events: &mut Option<mpsc::Unb
                 ..Default::default()
             };
             bot.local_participant().publish_track(LocalTrack::Audio(track), opts).await.map_err(|e| e.to_string())?;
-            let (ftx, mut frx) = mpsc::channel::<Vec<i16>>(64);
+            let per = (rate / 100) as usize;
             RT.spawn(async move {
-                let mut pending: Vec<i16> = Vec::with_capacity(1920 * 4);
+                let mut pending: Vec<i16> = Vec::with_capacity(per * 8);
                 while let Some(chunk) = frx.recv().await {
                     pending.extend_from_slice(&chunk);
-                    while pending.len() >= 960 {
-                        let data: Vec<i16> = pending.drain(..960).collect();
-                        let frame = AudioFrame { data: data.into(), sample_rate: 48_000, num_channels: 2, samples_per_channel: 480 };
+                    while pending.len() >= per * 2 {
+                        let data: Vec<i16> = pending.drain(..per * 2).collect();
+                        let frame = AudioFrame { data: data.into(), sample_rate: rate, num_channels: 2, samples_per_channel: per as u32 };
                         if source.capture_frame(&frame).await.is_err() {
                             return;
                         }
                     }
                 }
             });
-            let stream = capture::app_audio(app.pid, Arc::new(move |left, right| {
-                let n = left.len().min(right.len());
-                let mut out = Vec::with_capacity(n * 2);
-                for i in 0..n {
-                    out.push((left[i].clamp(-1.0, 1.0) * 32767.0) as i16);
-                    out.push((right[i].clamp(-1.0, 1.0) * 32767.0) as i16);
-                }
-                let _ = ftx.try_send(out);
-            }))?;
             l.music = Some((stream, bot));
             report(Report::Music(Some(app.name)));
         }
