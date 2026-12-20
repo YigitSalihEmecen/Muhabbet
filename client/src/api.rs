@@ -65,6 +65,8 @@ pub enum Event {
     Online { users: Vec<User> },
     User { user: User },
     Voice { channel_id: i64, members: Vec<VoiceMember> },
+    Typing { channel_id: i64, user_id: i64 },
+    MessageDeleted { channel_id: i64, id: i64 },
     Pong,
     #[serde(other)]
     Unknown,
@@ -102,9 +104,20 @@ async fn check(r: reqwest::Response) -> Result<reqwest::Response, String> {
     Err(body["error"].as_str().map(str::to_owned).unwrap_or_else(|| format!("Server said {status}")))
 }
 
+pub const PAGE: usize = 60;
+pub const UNREACHABLE: &str = "Can't reach the server. Is Tailscale on?";
+const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+/// We ping every 10 s and the server answers each one; this long without a frame means the
+/// link died without saying so (Wi-Fi change, sleep), and waiting longer only shows stale chat.
+const SILENCE: Duration = Duration::from_secs(16);
+
+fn jitter_seed() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+}
+
 fn net_err(e: reqwest::Error) -> String {
     if e.is_connect() || e.is_timeout() {
-        "Can't reach the server. Is Tailscale on?".into()
+        UNREACHABLE.into()
     } else {
         e.to_string()
     }
@@ -127,7 +140,7 @@ impl Session {
     }
 
     async fn json<T: serde::de::DeserializeOwned>(&self, rb: reqwest::RequestBuilder) -> Result<T, String> {
-        check(rb.send().await.map_err(net_err)?).await?.json().await.map_err(|e| e.to_string())
+        check(rb.timeout(CALL_TIMEOUT).send().await.map_err(net_err)?).await?.json().await.map_err(|e| e.to_string())
     }
 
     pub async fn me(&self) -> Result<User, String> {
@@ -144,12 +157,29 @@ impl Session {
 
     pub async fn messages(&self, channel: i64, before: Option<i64>) -> Result<Vec<Message>, String> {
         let q = before.map(|b| format!("&before={b}")).unwrap_or_default();
-        self.json(self.req(reqwest::Method::GET, &format!("/api/channels/{channel}/messages?limit=60{q}"))).await
+        self.json(self.req(reqwest::Method::GET, &format!("/api/channels/{channel}/messages?limit={PAGE}{q}"))).await
     }
 
+    /// Posts a message, trying again through a short outage. The nonce lets the server spot a
+    /// retry of something it already stored, so a lost reply never posts twice.
     pub async fn send(&self, channel: i64, text: String, attachments: Vec<String>) -> Result<Message, String> {
-        let body = serde_json::json!({ "text": text, "attachments": attachments });
-        self.json(self.req(reqwest::Method::POST, &format!("/api/channels/{channel}/messages")).json(&body)).await
+        let body = serde_json::json!({ "text": text, "attachments": attachments, "nonce": format!("{:x}", jitter_seed()) });
+        let mut wait = 1;
+        loop {
+            let r = self.json(self.req(reqwest::Method::POST, &format!("/api/channels/{channel}/messages")).json(&body)).await;
+            match r {
+                Err(e) if e == UNREACHABLE && wait <= 4 => {
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    wait *= 2;
+                }
+                r => return r,
+            }
+        }
+    }
+
+    pub async fn delete_message(&self, channel: i64, id: i64) -> Result<(), String> {
+        let rb = self.req(reqwest::Method::DELETE, &format!("/api/channels/{channel}/messages/{id}"));
+        check(rb.timeout(CALL_TIMEOUT).send().await.map_err(net_err)?).await.map(|_| ())
     }
 
     pub async fn upload(&self, path: PathBuf) -> Result<Attachment, String> {
@@ -167,7 +197,7 @@ impl Session {
             .header("Content-Type", mime)
             .header("Content-Length", len)
             .body(body);
-        self.json(rb).await
+        check(rb.send().await.map_err(net_err)?).await?.json().await.map_err(|e| e.to_string())
     }
 
     pub async fn fetch(&self, url: &str) -> Result<Vec<u8>, String> {
@@ -194,14 +224,19 @@ impl Session {
                 if let Ok((ws, _)) = tokio_tungstenite::connect_async(&url).await {
                     wait = 1;
                     let (mut sink, mut stream) = ws.split();
-                    let mut ping = tokio::time::interval(Duration::from_secs(25));
+                    let mut ping = tokio::time::interval(Duration::from_secs(10));
+                    let mut heard = tokio::time::Instant::now();
                     loop {
                         tokio::select! {
                             msg = stream.next() => match msg {
-                                Some(Ok(WsMsg::Text(t))) => if let Ok(ev) = serde_json::from_str::<Event>(&t) { on(ev) },
-                                Some(Ok(_)) => {}
+                                Some(Ok(WsMsg::Text(t))) => {
+                                    heard = tokio::time::Instant::now();
+                                    if let Ok(ev) = serde_json::from_str::<Event>(&t) { on(ev) }
+                                }
+                                Some(Ok(_)) => heard = tokio::time::Instant::now(),
                                 _ => break,
                             },
+                            _ = tokio::time::sleep_until(heard + SILENCE) => break,
                             out = rx.recv() => match out {
                                 Some(text) => if sink.send(WsMsg::text(text)).await.is_err() { break },
                                 None => return,
@@ -213,7 +248,8 @@ impl Session {
                 if rx.is_closed() {
                     return;
                 }
-                tokio::time::sleep(Duration::from_secs(wait)).await;
+                // Spread out so everyone doesn't knock at the same instant after a server restart.
+                tokio::time::sleep(Duration::from_millis(wait * 1000 + (jitter_seed() / 1000 % 1000) as u64)).await;
                 wait = (wait * 2).min(15);
             }
         });

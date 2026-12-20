@@ -7,13 +7,13 @@ mod ink;
 mod overlay;
 mod perf;
 mod player;
-mod retro;
 mod sfx;
 mod ui;
 mod views;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use api::{Channel, Event, Message, RT, Session, User, VoiceMember};
@@ -38,9 +38,8 @@ pub struct Config {
     pub fps: usize,
     #[serde(default)]
     pub dark: bool,
-    /// 0 off, otherwise 1 + index into `retro::Retro::ALL`.
     #[serde(default)]
-    pub low: usize,
+    pub low_data: bool,
     #[serde(default = "full")]
     pub music_volume: f32,
     #[serde(default = "yes")]
@@ -53,12 +52,6 @@ fn full() -> f32 {
 
 fn yes() -> bool {
     true
-}
-
-impl Config {
-    pub fn retro(&self) -> Option<retro::Retro> {
-        self.low.checked_sub(1).and_then(|i| retro::Retro::ALL.get(i).copied())
-    }
 }
 
 fn config_path() -> PathBuf {
@@ -169,6 +162,8 @@ pub struct State {
     pub speakers: Vec<(String, String)>,
     pub images: Option<ImageCache>,
     pub thumbs: HashMap<String, Image>,
+    /// Channels whose history is loaded all the way back.
+    pub oldest: HashSet<i64>,
     pub toast: Option<(String, u64)>,
     pub toast_seq: u64,
     pub shimmer_until: Option<Instant>,
@@ -177,11 +172,24 @@ pub struct State {
     pub full: Option<String>,
     /// The shared screen being drawn on, if any.
     pub pen: Option<String>,
+    /// The full-screen picture-in-picture's corner (bit 0: right, bit 1: bottom).
+    pub pip_corner: u8,
+    /// How far the picture-in-picture is being dragged from its corner.
+    pub pip_drag: Option<[f32; 2]>,
+    pub full_cams_hidden: bool,
     pub ink: Vec<ink::Stroke>,
     pub ink_seq: u32,
     pub settings_tab: usize,
     pub perf: Vec<perf::Sample>,
     pub perf_running: bool,
+    /// Who else is typing in the open channel, and when they last said so.
+    /// A dropped call we are trying to get back into: channel, muted, deafened, attempts so far.
+    rejoin: Option<(i64, bool, bool, u32)>,
+    watch: Option<HashSet<String>>,
+    pub typing: HashMap<i64, Instant>,
+    typing_sent: Option<Instant>,
+    /// Messages from others that arrived while nobody was looking.
+    pub unread: u32,
     next_upload: u64,
 }
 
@@ -226,17 +234,26 @@ impl State {
             speakers: vec![],
             images: None,
             thumbs: HashMap::new(),
+            oldest: HashSet::new(),
             toast: None,
             toast_seq: 0,
             shimmer_until: None,
             drop_hover: false,
             full: None,
             pen: None,
+            pip_corner: 3,
+            pip_drag: None,
+            full_cams_hidden: false,
             ink: vec![],
             ink_seq: 0,
             settings_tab: 0,
             perf: vec![],
             perf_running: false,
+            rejoin: None,
+            watch: None,
+            typing: HashMap::new(),
+            typing_sent: None,
+            unread: 0,
             next_upload: 0,
         }
     }
@@ -368,6 +385,7 @@ fn enter(s: &mut State, session: Session, user: User, _tx: &mut Tx) {
     });
     call::send(call::Cmd::Devices);
     call::send(call::Cmd::MusicVolume(s.cfg.music_volume));
+    call::send(call::Cmd::Low(s.cfg.low_data));
 }
 
 pub fn logout(s: &mut State, tx: &mut Tx) {
@@ -378,6 +396,11 @@ pub fn logout(s: &mut State, tx: &mut Tx) {
     s.session = None;
     s.me = None;
     s.messages.clear();
+    s.oldest.clear();
+    s.thumbs.clear();
+    s.loading.clear();
+    s.typing.clear();
+    clear_unread(s);
     s.voice.clear();
     s.modal = Modal::None;
     s.screen = Screen::Login;
@@ -390,6 +413,7 @@ fn on_event(s: &mut State, ev: Event, tx: &mut Tx) {
             s.me = Some(user);
             s.online = online;
             s.voice = voice.into_iter().filter_map(|(k, v)| Some((k.parse().ok()?, v))).collect();
+            catch_up(s);
             if let Some(ch) = s.call.channel {
                 s.ws_send(serde_json::json!({ "t": "voice_join", "channel_id": ch }));
                 s.send_voice_state();
@@ -399,12 +423,24 @@ fn on_event(s: &mut State, ev: Event, tx: &mut Tx) {
             let ch = message.channel_id;
             fetch_images(s, std::slice::from_ref(&message));
             let mine = s.me.as_ref().is_some_and(|me| me.id == message.author.id);
-            let list = s.messages.entry(ch).or_default();
-            if !list.iter().any(|m| m.id == message.id) {
+            let author = message.author.id;
+            let fresh = match s.messages.get_mut(&ch) {
+                Some(list) if list.iter().any(|m| m.id == message.id) => false,
+                Some(list) => {
+                    list.push(message);
+                    true
+                }
+                None => true,
+            };
+            if fresh {
+                s.typing.remove(&author);
                 if !mine {
                     sfx::play(sfx::Sfx::Message);
+                    if ch != s.current || !tx.window_visible() {
+                        s.unread += 1;
+                        set_badge(s.unread);
+                    }
                 }
-                list.push(message);
             }
             if ch == s.current {
                 tx.scroll_to_bottom("messages");
@@ -425,7 +461,79 @@ fn on_event(s: &mut State, ev: Event, tx: &mut Tx) {
             }
             s.voice.insert(channel_id, members);
         }
+        Event::Typing { channel_id, user_id } => {
+            if channel_id != s.current {
+                return;
+            }
+            s.typing.insert(user_id, Instant::now());
+            let h = s.handle.clone();
+            RT.spawn(async move {
+                tokio::time::sleep(TYPING_SHOWN + Duration::from_millis(50)).await;
+                h.update_if(|s, _| {
+                    let n = s.typing.len();
+                    s.typing.retain(|_, at| at.elapsed() < TYPING_SHOWN);
+                    s.typing.len() != n
+                });
+            });
+        }
+        Event::MessageDeleted { channel_id, id } => {
+            if let Some(list) = s.messages.get_mut(&channel_id) {
+                list.retain(|m| m.id != id);
+            }
+        }
         Event::Pong | Event::Unknown => {}
+    }
+}
+
+const TYPING_SHOWN: Duration = Duration::from_secs(5);
+
+/// Call from the composer's change handler: tells the others, at most once every 3 s.
+pub fn note_typing(s: &mut State) {
+    if s.draft.text.is_empty() || s.typing_sent.is_some_and(|at| at.elapsed() < Duration::from_secs(3)) {
+        return;
+    }
+    s.typing_sent = Some(Instant::now());
+    s.ws_send(serde_json::json!({ "t": "typing", "channel_id": s.current }));
+}
+
+/// Names of the others typing in the open channel right now.
+pub fn typing_names(s: &State) -> Vec<String> {
+    let mut v: Vec<String> = s.online.iter().filter(|u| s.typing.get(&u.id).is_some_and(|at| at.elapsed() < TYPING_SHOWN)).map(|u| u.name.clone()).collect();
+    v.sort();
+    v
+}
+
+/// Deletes one of this user's own messages in the open channel.
+pub fn delete_message(s: &mut State, id: i64) {
+    let Some(c) = s.session.clone() else { return };
+    let ch = s.current;
+    s.spawn(async move { c.delete_message(ch, id).await }, move |s, r, tx| match r {
+        Ok(()) => {
+            if let Some(list) = s.messages.get_mut(&ch) {
+                list.retain(|m| m.id != id);
+            }
+        }
+        Err(e) => s.toast(e, tx),
+    });
+}
+
+/// Main thread only (AppKit).
+fn set_badge(n: u32) {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    let label = (n > 0).then(|| objc2_foundation::NSString::from_str(&n.to_string()));
+    // SAFETY: plain AppKit messages on the main thread; a nil label clears the badge.
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let tile: *mut AnyObject = msg_send![app, dockTile];
+        let _: () = msg_send![tile, setBadgeLabel: label.as_deref()];
+    }
+}
+
+fn clear_unread(s: &mut State) {
+    if s.unread > 0 {
+        s.unread = 0;
+        set_badge(0);
     }
 }
 
@@ -440,14 +548,15 @@ fn recolor(s: &mut State, u: &User) {
 
 /// Picks this user's chrome tint; everyone sees it as soon as the server broadcasts it.
 pub fn toggle_camera(s: &mut State) {
-    call::send(call::Cmd::Camera { on: !s.call.camera, low: s.cfg.retro() });
+    call::send(call::Cmd::Camera { on: !s.call.camera });
 }
 
 pub fn set_low(s: &mut State, i: usize) {
-    s.cfg.low = i;
+    s.cfg.low_data = i == 1;
+    call::send(call::Cmd::Low(s.cfg.low_data));
     s.cfg.save();
     if s.call.camera {
-        call::send(call::Cmd::Camera { on: true, low: s.cfg.retro() });
+        call::send(call::Cmd::Camera { on: true });
     }
 }
 
@@ -495,6 +604,8 @@ pub fn set_tint(s: &mut State, color: &str) {
 pub fn open_channel(s: &mut State, id: i64, tx: &mut Tx) {
     s.current = id;
     s.stage = None;
+    s.typing.clear();
+    clear_unread(s);
     tx.scroll_to_bottom("messages");
     if s.messages.contains_key(&id) || !s.loading.insert(id) {
         return;
@@ -504,6 +615,9 @@ pub fn open_channel(s: &mut State, id: i64, tx: &mut Tx) {
         s.loading.remove(&id);
         match r {
             Ok(list) => {
+                if list.len() < api::PAGE {
+                    s.oldest.insert(id);
+                }
                 fetch_images(s, &list);
                 s.messages.insert(id, list);
                 tx.scroll_to_bottom("messages");
@@ -512,6 +626,62 @@ pub fn open_channel(s: &mut State, id: i64, tx: &mut Tx) {
         }
     });
 }
+
+/// After every (re)connect: pull what was said while the socket was down.
+fn catch_up(s: &mut State) {
+    let Some(c) = s.session.clone() else { return };
+    for id in s.messages.keys().copied().collect::<Vec<_>>() {
+        let c = c.clone();
+        s.spawn(async move { c.messages(id, None).await }, move |s, r, tx| {
+            let Ok(fresh) = r else { return };
+            fetch_images(s, &fresh);
+            let list = s.messages.entry(id).or_default();
+            if fresh.len() == api::PAGE && list.iter().all(|m| m.id < fresh[0].id) {
+                *list = fresh;
+                s.oldest.remove(&id);
+            } else {
+                let from = if fresh.len() < api::PAGE { 0 } else { fresh[0].id };
+                list.retain(|m| m.id < from || fresh.iter().any(|f| f.id == m.id));
+                let have: HashSet<i64> = list.iter().map(|m| m.id).collect();
+                let kept = list.len();
+                list.extend(fresh.into_iter().filter(|m| !have.contains(&m.id)));
+                if list.len() == kept {
+                    return;
+                }
+                list.sort_by_key(|m| m.id);
+            }
+            if id == s.current {
+                tx.scroll_to_bottom("messages");
+            }
+        });
+    }
+}
+
+/// Fetches the page of history above the oldest message on screen.
+pub fn load_older(s: &mut State) {
+    let ch = s.current;
+    let (Some(c), Some(first)) = (s.session.clone(), s.messages.get(&ch).and_then(|l| l.first()).map(|m| m.id)) else { return };
+    if s.oldest.contains(&ch) || !s.loading.insert(ch) {
+        return;
+    }
+    s.spawn(async move { c.messages(ch, Some(first)).await }, move |s, r, tx| {
+        s.loading.remove(&ch);
+        match r {
+            Ok(older) => {
+                let Some(list) = s.messages.get_mut(&ch).filter(|l| l.first().is_some_and(|m| m.id == first)) else { return };
+                list.splice(0..0, older.iter().cloned());
+                if older.len() < api::PAGE {
+                    s.oldest.insert(ch);
+                }
+                fetch_images(s, &older);
+            }
+            Err(e) => s.toast(e, tx),
+        }
+    });
+}
+
+/// Chat pictures are drawn at most this wide; decoding them any larger only burns shared memory.
+const THUMB_PT: f32 = 420.0;
 
 fn fetch_images(s: &mut State, list: &[Message]) {
     let Some(c) = s.session.clone() else { return };
@@ -525,7 +695,7 @@ fn fetch_images(s: &mut State, list: &[Message]) {
             if let Ok(bytes) = c.fetch(&a.url).await {
                 h.update(move |s, _| {
                     if let Some(cache) = &s.images {
-                        let img = cache.load(bytes);
+                        let img = cache.load_scaled_with_limits(bytes, THUMB_PT, 2.0, rune::ImageLimits::new().with_stream_animations_over(8 << 20));
                         s.thumbs.insert(a.id, img);
                     }
                 });
@@ -547,11 +717,25 @@ pub fn send_message(s: &mut State, tx: &mut Tx) {
     let Some(c) = s.session.clone() else { return };
     let ch = s.current;
     s.draft.clear();
-    s.uploads.clear();
+    s.typing_sent = None;
+    let uploads = std::mem::take(&mut s.uploads);
     sfx::play(sfx::Sfx::Send);
     tx.scroll_to_bottom("messages");
-    s.spawn(async move { c.send(ch, text, files).await }, |s, r, tx| {
+    let unsent = text.clone();
+    s.spawn(async move { c.send(ch, text, files).await }, move |s, r, tx| {
+        if let Ok(m) = &r {
+            // The socket normally delivers our own message too; with it down, this is the only copy.
+            if let Some(list) = s.messages.get_mut(&ch).filter(|l| !l.iter().any(|x| x.id == m.id)) {
+                list.push(m.clone());
+            }
+        }
         if let Err(e) = r {
+            if s.uploads.is_empty() {
+                s.uploads = uploads;
+            }
+            if s.current == ch && s.draft.text.is_empty() {
+                s.draft.insert(&unsent);
+            }
             s.toast(e, tx);
         }
     });
@@ -604,7 +788,42 @@ pub fn join(s: &mut State, channel: i64, tx: &mut Tx) {
     let _ = tx;
 }
 
+const REJOIN_TRIES: u32 = 7;
+
+/// After a call drops on its own: tries to get back in with growing pauses (2 s … 30 s, about
+/// two minutes in all), unless the user left or rejoined by hand meanwhile.
+fn rejoin_later(s: &mut State) {
+    let Some((_, _, _, tries)) = s.rejoin else { return };
+    let wait = Duration::from_secs((2u64 << tries.min(4)).min(30));
+    s.spawn(tokio::time::sleep(wait), move |s, _, tx| {
+        let Some((ch, _, _, n)) = s.rejoin.as_mut() else { return };
+        if *n != tries || s.call.channel.is_some() {
+            return;
+        }
+        *n += 1;
+        let ch = *ch;
+        if *n > REJOIN_TRIES {
+            s.rejoin = None;
+            s.toast("Couldn't get back into the call", tx);
+            return;
+        }
+        if s.call.joining.is_none() {
+            join(s, ch, tx);
+        }
+        rejoin_later(s);
+    });
+}
+
+/// Tells the call engine which tiles are on screen (None: all), so nothing else is received.
+pub fn set_watch(s: &mut State, keys: Option<HashSet<String>>) {
+    if s.watch != keys {
+        s.watch = keys.clone();
+        call::send(call::Cmd::Watch(keys));
+    }
+}
+
 pub fn leave_call(s: &mut State) {
+    s.rejoin = None;
     if s.call.channel.is_some() || s.call.joining.is_some() {
         call::send(call::Cmd::Leave);
         s.ws_send(serde_json::json!({ "t": "voice_leave" }));
@@ -699,12 +918,20 @@ fn on_call(s: &mut State, r: call::Report, tx: &mut Tx) {
     match r {
         Joined(ch) => {
             s.call = CallUi { channel: Some(ch), ..CallUi::default() };
+            s.watch = None;
+            if let Some((_, muted, deafened, _)) = s.rejoin.take() {
+                s.call.muted = muted;
+                s.call.deafened = deafened;
+                call::send(call::Cmd::Deafen(deafened));
+                call::send(call::Cmd::Mute(muted || deafened));
+            }
             sfx::play(sfx::Sfx::Join);
             s.ws_send(serde_json::json!({ "t": "voice_join", "channel_id": ch }));
             s.send_voice_state();
             s.shimmer();
         }
         Left(reason) => {
+            let dropped = s.call.channel.filter(|_| reason.is_some()).map(|ch| (ch, s.call.muted, s.call.deafened, 0));
             let was = s.call.channel.take().is_some();
             s.call = CallUi::default();
             s.stage = None;
@@ -719,7 +946,11 @@ fn on_call(s: &mut State, r: call::Report, tx: &mut Tx) {
                 sfx::play(sfx::Sfx::Leave);
             }
             if let Some(r) = reason {
-                s.toast(r, tx);
+                s.toast(if dropped.is_some() { "Call dropped, reconnecting…".into() } else { r }, tx);
+            }
+            if dropped.is_some() && s.rejoin.is_none() {
+                s.rejoin = dropped;
+                rejoin_later(s);
             }
         }
         Tiles(t) => {
@@ -731,10 +962,16 @@ fn on_call(s: &mut State, r: call::Report, tx: &mut Tx) {
                     *slot = None;
                 }
             }
+            // Every tile wakes the window through one pacer: two 30 fps feeds out of step would
+            // otherwise redraw and present the whole window 60 times a second.
+            let pace = if t.iter().any(|x| x.screen) { 15 } else { 30 };
+            let waker = paced(waker_of(s), Duration::from_millis(pace));
             for tile in &t {
-                tile.surface.set_waker(waker_of(s));
+                tile.surface.set_waker(waker.clone());
             }
             s.call.tiles = t;
+            let shown = views::watched(s);
+            set_watch(s, shown);
         }
         Speaking(ids) => s.call.speaking = ids.into_iter().collect(),
         Quality(q) => s.call.quality = q,
@@ -777,6 +1014,48 @@ thread_local! {
     static WAKER: std::cell::RefCell<Option<Waker>> = const { std::cell::RefCell::new(None) };
 }
 
+/// A waker that passes on at most one wake per `gap`; a wake that comes sooner is held until
+/// the gap is over, never dropped, so the newest frame always reaches the screen.
+fn paced(inner: Waker, gap: Duration) -> Waker {
+    let state = Arc::new(std::sync::Mutex::new((Instant::now() - gap, false)));
+    Arc::new(move || {
+        let mut st = state.lock().unwrap();
+        let due = st.0 + gap;
+        if Instant::now() >= due {
+            st.0 = Instant::now();
+            drop(st);
+            inner();
+        } else if !st.1 {
+            st.1 = true;
+            let (state, inner) = (state.clone(), inner.clone());
+            RT.spawn(async move {
+                tokio::time::sleep_until(due.into()).await;
+                *state.lock().unwrap() = (Instant::now(), false);
+                inner();
+            });
+        }
+    })
+}
+
+#[cfg(test)]
+mod pace_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+    #[test]
+    fn a_burst_of_wakes_becomes_one_per_gap_and_the_last_is_kept() {
+        let n = Arc::new(AtomicU32::new(0));
+        let n2 = n.clone();
+        let w = paced(Arc::new(move || { n2.fetch_add(1, Relaxed); }), Duration::from_millis(40));
+        for _ in 0..50 {
+            w();
+        }
+        assert_eq!(n.load(Relaxed), 1);
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(n.load(Relaxed), 2);
+    }
+}
+
 fn waker_of(_: &State) -> Waker {
     WAKER.with(|w| w.borrow().clone()).expect("waker set in setup")
 }
@@ -801,6 +1080,12 @@ fn main() {
     let app = App::new(spec)
         .titlebar(Titlebar::new(52.0).traffic_lights(20.0, 20.0))
         .macos_window(MacWindowOptions::default())
+        .on_visibility(|s, shown, _| {
+            call::send(call::Cmd::Visible(shown));
+            if shown {
+                clear_unread(s);
+            }
+        })
         .compositor(fx::Chrome::default());
     let handle = app.handle();
     let report_handle = handle.clone();

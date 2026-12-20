@@ -1,10 +1,11 @@
 #!/bin/bash
 # Builds Muhabbet.app (release) into dist/, signs it with a stable self-signed identity (so
 # macOS privacy grants survive rebuilds), installs it to /Applications and
-# zips a copy to share. Usage: client/bundle.sh [--no-install]
+# zips a copy to share. Usage: [PUBLIC=1] client/bundle.sh [--no-install]
 set -euo pipefail
 cd "$(dirname "$0")/.."
-[ -f .muhabbet-server ] && export MUHABBET_SERVER="$(cat .muhabbet-server)"
+# PUBLIC=1 leaves the default server out, for a build anyone can point at their own.
+[ -z "${PUBLIC:-}" ] && [ -f .muhabbet-server ] && export MUHABBET_SERVER="$(cat .muhabbet-server)"
 cargo build --release -p muhabbet
 OUT="$HOME/Library/Caches/muhabbet-target/dist"; mkdir -p "$OUT" dist
 APP="$OUT/Muhabbet.app"
@@ -23,11 +24,12 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleExecutable</key><string>Muhabbet</string>
   <key>CFBundleIconFile</key><string>Muhabbet</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleShortVersionString</key><string>0.2.0</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>Muhabbet uses your microphone in voice calls.</string>
+  <key>NSCameraReactionEffectGesturesEnabledDefault</key><false/>
   <key>NSCameraUsageDescription</key><string>Muhabbet uses your camera when you turn on video.</string>
   <key>NSAudioCaptureUsageDescription</key><string>Muhabbet captures one app's audio when you share music.</string>
 </dict>

@@ -2,7 +2,12 @@
 //! "footprint" Activity Monitor shows; CPU is this process's share of one core; GPU numbers are
 //! the whole Mac's (macOS keeps no per-app GPU figure); network comes from WebRTC's own stats.
 
+use std::ffi::c_void;
 use std::time::{Duration, Instant};
+
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2_foundation::{NSDictionary, NSNumber, NSString};
 
 use crate::api::RT;
 use crate::{Modal, State, call};
@@ -77,12 +82,32 @@ fn cpu_seconds() -> f64 {
     t(r.utime) + t(r.stime)
 }
 
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOServiceMatching(name: *const std::ffi::c_char) -> *const c_void;
+    fn IOServiceGetMatchingService(main_port: u32, matching: *const c_void) -> u32;
+    fn IORegistryEntryCreateCFProperty(entry: u32, key: *const c_void, allocator: *const c_void, options: u32) -> *mut c_void;
+    fn IOObjectRelease(object: u32) -> i32;
+}
+
 /// Whole-Mac GPU busy % and memory in use, from the GPU driver's own statistics.
 fn gpu() -> (Option<f32>, Option<u64>) {
-    let Ok(out) = std::process::Command::new("/usr/sbin/ioreg").args(["-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"]).output() else { return (None, None) };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let num = |key: &str| text.split(key).nth(1).and_then(|r| r.trim_start_matches(['"', '=']).split(|c: char| !c.is_ascii_digit()).next()?.parse::<u64>().ok());
-    (num("\"Device Utilization %\"").map(|v| v as f32), num("\"In use system memory\""))
+    // SAFETY: plain IOKit registry reads; the matching dictionary is consumed by the lookup, the
+    // service is released below, and the property comes back retained as a CFDictionary, which
+    // is toll-free bridged to NSDictionary.
+    let stats = unsafe {
+        let service = IOServiceGetMatchingService(0, IOServiceMatching(c"IOAccelerator".as_ptr()));
+        if service == 0 {
+            return (None, None);
+        }
+        let key = NSString::from_str("PerformanceStatistics");
+        let stats = IORegistryEntryCreateCFProperty(service, Retained::as_ptr(&key).cast(), std::ptr::null(), 0);
+        IOObjectRelease(service);
+        Retained::from_raw(stats.cast::<NSDictionary<NSString, AnyObject>>())
+    };
+    let Some(stats) = stats else { return (None, None) };
+    let num = |key: &str| Some(stats.objectForKey(&NSString::from_str(key))?.downcast::<NSNumber>().ok()?.unsignedLongLongValue());
+    (num("Device Utilization %").map(|v| v as f32), num("In use system memory"))
 }
 
 pub fn visible(s: &State) -> bool {
@@ -101,7 +126,7 @@ pub fn start(s: &mut State) {
         let mut last_net: Option<(Instant, call::Net)> = None;
         loop {
             let net = call::stats().await;
-            let (ram, (gpu, gpu_mem)) = tokio::task::spawn_blocking(|| (footprint(), gpu())).await.unwrap_or_default();
+            let (ram, (gpu, gpu_mem)) = (footprint(), gpu());
             let (t1, c1) = (Instant::now(), cpu_seconds());
             let cpu = ((c1 - c0) / (t1 - t0).as_secs_f64() * 100.0) as f32;
             (t0, c0) = (t1, c1);
@@ -172,5 +197,12 @@ mod tests {
         let ram = super::footprint();
         assert!(ram > 1 << 20 && ram < 1 << 40, "footprint {ram}");
         assert!(super::cpu_seconds() >= 0.0);
+    }
+
+    #[test]
+    fn reads_gpu_statistics_without_a_subprocess() {
+        let (busy, mem) = super::gpu();
+        assert!(busy.is_some_and(|v| (0.0..=100.0).contains(&v)), "gpu busy {busy:?}");
+        assert!(mem.is_some_and(|v| v > 1 << 20), "gpu memory {mem:?}");
     }
 }

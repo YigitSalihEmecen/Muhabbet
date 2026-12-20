@@ -60,11 +60,15 @@ fn processes(app: &AudioApp) -> Result<Vec<u32>, String> {
         .collect())
 }
 
+/// The callback plus the left/right buffers the IOProc deinterleaves into, reused so the
+/// real-time thread never allocates.
+type Sink = (AudioFn, Vec<f32>, Vec<f32>);
+
 pub struct Tap {
     tap: u32,
     device: u32,
     proc_id: AudioDeviceIOProcID,
-    on: *mut AudioFn,
+    on: *mut Sink,
 }
 // SAFETY: the ids are plain integers; `on` is only touched by the IOProc and freed after it stops.
 unsafe impl Send for Tap {}
@@ -78,7 +82,8 @@ unsafe extern "C-unwind" fn io_proc(
     _: NonNull<AudioTimeStamp>,
     data: *mut c_void,
 ) -> i32 {
-    let on = unsafe { &*(data as *const AudioFn) };
+    // SAFETY: `data` is the `Sink` owned by the `Tap`; only this IOProc, one call at a time, touches it.
+    let (on, left, right) = unsafe { &mut *(data as *mut Sink) };
     let list = unsafe { input.as_ref() };
     let bufs = unsafe { std::slice::from_raw_parts(list.mBuffers.as_ptr(), list.mNumberBuffers as usize) };
     let samples = |b: &objc2_core_audio_types::AudioBuffer| -> &[f32] {
@@ -86,9 +91,13 @@ unsafe extern "C-unwind" fn io_proc(
     };
     match bufs {
         [b] if b.mNumberChannels == 2 => {
-            let s = samples(b);
-            let (l, r): (Vec<f32>, Vec<f32>) = s.chunks_exact(2).map(|c| (c[0], c[1])).unzip();
-            on(&l, &r);
+            left.clear();
+            right.clear();
+            for c in samples(b).chunks_exact(2) {
+                left.push(c[0]);
+                right.push(c[1]);
+            }
+            on(left, right);
         }
         [b] => on(samples(b), samples(b)),
         [l, r, ..] => on(samples(l), samples(r)),
@@ -125,7 +134,7 @@ impl Tap {
         let cf = unsafe { &*(Retained::as_ptr(&dict) as *const CFDictionary) };
         ok(unsafe { AudioHardwareCreateAggregateDevice(cf, NonNull::from(&mut me.device)) }, "AudioHardwareCreateAggregateDevice")?;
 
-        me.on = Box::into_raw(Box::new(on));
+        me.on = Box::into_raw(Box::new((on, Vec::with_capacity(4096), Vec::with_capacity(4096))));
         ok(
             unsafe { AudioDeviceCreateIOProcID(me.device, Some(io_proc), me.on.cast(), NonNull::from(&mut me.proc_id)) },
             "AudioDeviceCreateIOProcID",

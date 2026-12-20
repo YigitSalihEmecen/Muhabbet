@@ -2,9 +2,9 @@
 //! the platform audio device module, capturers and remote video pumps. The UI talks to it with
 //! `Cmd`s and hears back through `Report`s.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -14,7 +14,6 @@ use livekit::webrtc::audio_frame::AudioFrame;
 use livekit::webrtc::audio_source::AudioSourceOptions;
 use livekit::webrtc::audio_source::native::NativeAudioSource;
 use livekit::webrtc::audio_stream::native::NativeAudioStream;
-use livekit::webrtc::prelude::I420Buffer;
 use livekit::webrtc::prelude::{RtcVideoSource, VideoBuffer, VideoFrame, VideoResolution, VideoRotation};
 use livekit::webrtc::rtp_parameters::DegradationPreference;
 use livekit::webrtc::rtp_sender::VideoEncoderBackend;
@@ -28,7 +27,6 @@ use tokio::sync::mpsc;
 use crate::api::RT;
 use crate::capture;
 use crate::player::Player;
-use crate::retro::{self, Retro};
 
 pub struct ScreenOpts {
     pub src: capture::Source,
@@ -41,7 +39,9 @@ pub enum Cmd {
     Leave,
     Mute(bool),
     Deafen(bool),
-    Camera { on: bool, low: Option<Retro> },
+    Camera { on: bool },
+    /// Low data mode: about a quarter of the usual bitrate for camera, half for screen, less for voice.
+    Low(bool),
     MusicVolume(f32),
     Screen(Option<ScreenOpts>),
     Music(Option<(capture::AudioApp, String, String)>),
@@ -51,7 +51,16 @@ pub enum Cmd {
     /// A drawing packet (see `ink.rs`) for everyone in the call.
     Ink(Vec<u8>),
     Stats(tokio::sync::oneshot::Sender<Option<Net>>),
+    /// Whether anyone can see the window. While nobody can, the server stops sending us video
+    /// at all, so nothing is received or decoded for a picture no one is looking at.
+    Visible(bool),
+    /// The tiles on screen right now (None: all of them). Video for any other tile is not
+    /// sent to us, and with nobody else watching its sender stops encoding it.
+    Watch(Option<HashSet<String>>),
 }
+
+static LOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Totals since the call began, as WebRTC counts them.
 #[derive(Clone, Default)]
@@ -78,7 +87,6 @@ pub struct Tile {
     pub local: bool,
     pub surface: NativeSurface,
     pub meter: Arc<Meter>,
-    pub low: Option<Retro>,
 }
 
 /// Frames seen and their size since the last read: what the quality tag shows.
@@ -101,14 +109,9 @@ impl Meter {
         (w > 0 && h > 0).then_some((w, h))
     }
 
-    fn label(&self, low: Option<Retro>) -> String {
-        let s = self.size.load(Relaxed);
-        let (w, h, fps) = ((s >> 32) as u32, s as u32, self.frames.swap(0, Relaxed));
-        match (low, h) {
-            (Some(r), _) => format!("{} · {w}×{h} · {fps} fps", r.key()),
-            (None, 0) => "waiting…".into(),
-            (None, _) => format!("{h}p · {fps} fps"),
-        }
+    fn label(&self) -> String {
+        let (h, fps) = (self.size.load(Relaxed) as u32, self.frames.swap(0, Relaxed));
+        if h == 0 { "waiting…".into() } else { format!("{h}p · {fps} fps") }
     }
 }
 
@@ -161,6 +164,7 @@ struct Live {
     players: HashMap<String, (Arc<Player>, tokio::task::JoinHandle<()>)>,
     local: Vec<Tile>,
     bot: String,
+    watch: Option<HashSet<String>>,
 }
 
 fn is_bot(identity: &str) -> bool {
@@ -175,7 +179,17 @@ impl Live {
     }
 
     fn quality(&self) -> HashMap<String, String> {
-        self.local.iter().chain(self.remote.values().map(|(t, _)| t)).map(|t| (t.key.clone(), t.meter.label(t.low))).collect()
+        self.local.iter().chain(self.remote.values().map(|(t, _)| t)).map(|t| (t.key.clone(), t.meter.label())).collect()
+    }
+
+    fn apply_watch(&self) {
+        let hidden = HIDDEN.load(Relaxed);
+        for p in self.room.remote_participants().into_values() {
+            for publ in p.track_publications().values().filter(|publ| publ.kind() == TrackKind::Video) {
+                let key = format!("{}:{}", p.identity(), publ.sid());
+                publ.set_enabled(!hidden && self.watch.as_ref().is_none_or(|w| w.contains(&key)));
+            }
+        }
     }
 
     fn set_music_level(&self) {
@@ -197,10 +211,17 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Cmd>, report: ReportFn) {
     let mut live: Option<Live> = None;
     let mut events: Option<mpsc::UnboundedReceiver<RoomEvent>> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut shown = HashMap::new();
+    // Space swipes flap visibility; only the state it settles on is sent to the server.
+    let mut settle: Option<tokio::time::Instant> = None;
     loop {
         tokio::select! {
-            _ = tick.tick() => {
+            _ = async { match settle { Some(t) => tokio::time::sleep_until(t).await, None => std::future::pending().await } } => {
+                settle = None;
+                if let Some(l) = live.as_ref() { l.apply_watch() }
+            }
+            _ = tick.tick(), if live.is_some() => {
                 let q = live.as_ref().map(Live::quality).unwrap_or_default();
                 if q != shown {
                     report(Report::Quality(q.clone()));
@@ -209,6 +230,11 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Cmd>, report: ReportFn) {
             }
             cmd = rx.recv() => {
                 let Some(cmd) = cmd else { return };
+                if let Cmd::Visible(v) = cmd {
+                    HIDDEN.store(!v, Relaxed);
+                    settle = Some(tokio::time::Instant::now() + Duration::from_millis(300));
+                    continue;
+                }
                 if let Err(e) = handle(cmd, &mut live, &mut events, &report).await {
                     report(Report::Error(e));
                 }
@@ -282,7 +308,7 @@ async fn handle(cmd: Cmd, live: &mut Option<Live>, events: &mut Option<mpsc::Unb
                 source: TrackSource::Microphone,
                 dtx: true,
                 red: true,
-                audio_encoding: Some(AudioEncoding { max_bitrate: 32_000 }),
+                audio_encoding: Some(AudioEncoding { max_bitrate: if LOW.load(Relaxed) { 20_000 } else { 32_000 } }),
                 stream: AV_STREAM.into(),
                 ..Default::default()
             };
@@ -300,6 +326,7 @@ async fn handle(cmd: Cmd, live: &mut Option<Live>, events: &mut Option<mpsc::Unb
                 players: HashMap::new(),
                 local: vec![],
                 bot: format!("music-u{me}"),
+                watch: None,
             };
             for p in l.room.remote_participants().values() {
                 for publ in p.track_publications().values() {
@@ -342,6 +369,13 @@ async fn handle(cmd: Cmd, live: &mut Option<Live>, events: &mut Option<mpsc::Unb
                 l.set_music_level();
             }
         }
+        Cmd::Visible(_) => {}
+        Cmd::Watch(w) => {
+            if let Some(l) = live.as_mut() {
+                l.watch = w;
+                l.apply_watch();
+            }
+        }
         Cmd::MusicVolume(v) => {
             MUSIC_VOLUME.store(v.clamp(0.0, 1.0).to_bits(), Relaxed);
             if let Some(l) = live.as_ref() {
@@ -358,7 +392,8 @@ async fn handle(cmd: Cmd, live: &mut Option<Live>, events: &mut Option<mpsc::Unb
                 l.audio.switch_playout_device(&PlayoutDeviceId::from_unchecked_guid(&id)).map_err(|e| e.to_string())?;
             }
         }
-        Cmd::Camera { on, low } => {
+        Cmd::Low(v) => LOW.store(v, Relaxed),
+        Cmd::Camera { on } => {
             let Some(l) = live.as_mut() else { return Ok(()) };
             if let Some((cam, publ)) = l.camera.take() {
                 drop(cam);
@@ -366,51 +401,32 @@ async fn handle(cmd: Cmd, live: &mut Option<Live>, events: &mut Option<mpsc::Unb
                 l.local.retain(|t| t.key != "local:camera");
             }
             if on {
-                let (w, h) = if low.is_some() { (retro::W, retro::H) } else { (1280, 720) };
-                let source = NativeVideoSource::new(VideoResolution { width: w, height: h, ..Default::default() }, false);
+                let source = NativeVideoSource::new(VideoResolution { width: 1280, height: 720, ..Default::default() }, false);
                 let preview = NativeSurface::new();
                 preview.set_mirrored(true);
                 let meter = Arc::new(Meter::default());
                 let (src, pv, m) = (source.clone(), preview.clone(), meter.clone());
                 let t0 = Instant::now();
-                let cam = match low {
-                    Some(style) => {
-                        let state = Mutex::new((retro::Levels::default(), 0u32));
-                        capture::Camera::start(Arc::new(move |pb, _| feed_low(&src, &pv, &m, pb, t0, style, &state)))?
-                    }
-                    None => capture::Camera::start(Arc::new(move |pb, _| feed(&src, Some(&pv), &m, pb, t0)))?,
-                };
-                let name = match low {
-                    Some(r) => format!("camera~{}", r.key()),
-                    None => "camera".into(),
-                };
-                let track = LocalVideoTrack::create_video_track(&name, RtcVideoSource::Native(source));
-                let opts = match low {
-                    // A tiny, smooth grayscale picture: VP8 in software keeps it to a few dozen kbit/s.
-                    Some(_) => TrackPublishOptions {
-                        source: TrackSource::Camera,
-                        video_codec: VideoCodec::VP8,
-                        simulcast: false,
-                        video_encoding: Some(VideoEncoding { max_bitrate: 80_000, max_framerate: 15.0 }),
-                        degradation_preference: Some(DegradationPreference::MaintainResolution),
-                        ..Default::default()
-                    },
-                    // HEVC in the media engine: still backgrounds cost almost nothing between
-                    // frames, so 720p30 looks clean well under a megabit.
-                    None => TrackPublishOptions {
-                        source: TrackSource::Camera,
-                        video_codec: VideoCodec::H265,
-                        video_encoder: VideoEncoderBackend::Hardware,
-                        simulcast: false,
-                        video_encoding: Some(VideoEncoding { max_bitrate: 950_000, max_framerate: 30.0 }),
-                        stream: AV_STREAM.into(),
-                        ..Default::default()
-                    },
+                let cam = capture::Camera::start(Arc::new(move |pb, _| feed(&src, Some(&pv), &m, pb, t0)))?;
+                let track = LocalVideoTrack::create_video_track("camera", RtcVideoSource::Native(source));
+                // HEVC in the media engine: still backgrounds cost almost nothing between frames,
+                // so 720p30 looks clean well under a megabit. Low data mode gives it a quarter of
+                // that at 15 fps and lets the encoder pick the resolution that fits.
+                let low = LOW.load(Relaxed);
+                let opts = TrackPublishOptions {
+                    source: TrackSource::Camera,
+                    video_codec: VideoCodec::H265,
+                    video_encoder: VideoEncoderBackend::Hardware,
+                    simulcast: false,
+                    video_encoding: Some(if low { VideoEncoding { max_bitrate: 240_000, max_framerate: 15.0 } } else { VideoEncoding { max_bitrate: 950_000, max_framerate: 30.0 } }),
+                    degradation_preference: low.then_some(DegradationPreference::Balanced),
+                    stream: AV_STREAM.into(),
+                    ..Default::default()
                 };
                 let publ = publish_video(&l.room, track, opts).await?;
                 l.camera = Some((cam, publ));
                 let name = l.room.local_participant().name().to_string();
-                l.local.push(Tile { key: "local:camera".into(), identity: l.room.local_participant().identity().to_string(), name, screen: false, local: true, surface: preview, meter, low });
+                l.local.push(Tile { key: "local:camera".into(), identity: l.room.local_participant().identity().to_string(), name, screen: false, local: true, surface: preview, meter });
             }
             report(Report::Camera(on));
             report(Report::Tiles(l.tiles()));
@@ -436,7 +452,7 @@ async fn handle(cmd: Cmd, live: &mut Option<Live>, events: &mut Option<mpsc::Unb
             let t0 = Instant::now();
             let (stream, size) = capture::screen(&o.src, h, fps, Arc::new(move |pb, _| feed(&src, Some(&pv), &m, pb, t0)))?;
             let px = size.0 as f64 * size.1 as f64;
-            let bitrate = (px * fps as f64 * 0.05).clamp(1_000_000.0, 12_000_000.0) as u64;
+            let bitrate = (px * fps as f64 * 0.05).clamp(1_000_000.0, 12_000_000.0) as u64 / if LOW.load(Relaxed) { 2 } else { 1 };
             let track = LocalVideoTrack::create_video_track("screen", RtcVideoSource::Native(source));
             let publish = TrackPublishOptions {
                 source: TrackSource::Screenshare,
@@ -450,7 +466,7 @@ async fn handle(cmd: Cmd, live: &mut Option<Live>, events: &mut Option<mpsc::Unb
             let publ = publish_video(&l.room, track, publish).await?;
             l.screen = Some((stream, publ));
             let name = l.room.local_participant().name().to_string();
-            l.local.push(Tile { key: "local:screen".into(), identity: l.room.local_participant().identity().to_string(), name, screen: true, local: true, surface: preview, meter, low: None });
+            l.local.push(Tile { key: "local:screen".into(), identity: l.room.local_participant().identity().to_string(), name, screen: true, local: true, surface: preview, meter });
             let label = format!("{} · {}p · {} fps", o.src.title, size.1, fps);
             report(Report::Screen(Some(label)));
             report(Report::Tiles(l.tiles()));
@@ -570,10 +586,6 @@ unsafe extern "C" {
     fn CFRetain(cf: *const std::ffi::c_void) -> *const std::ffi::c_void;
     fn CVPixelBufferGetWidth(pb: *mut std::ffi::c_void) -> usize;
     fn CVPixelBufferGetHeight(pb: *mut std::ffi::c_void) -> usize;
-    fn CVPixelBufferLockBaseAddress(pb: *mut std::ffi::c_void, flags: u64) -> i32;
-    fn CVPixelBufferUnlockBaseAddress(pb: *mut std::ffi::c_void, flags: u64) -> i32;
-    fn CVPixelBufferGetBaseAddressOfPlane(pb: *mut std::ffi::c_void, plane: usize) -> *const u8;
-    fn CVPixelBufferGetBytesPerRowOfPlane(pb: *mut std::ffi::c_void, plane: usize) -> usize;
 }
 
 /// Hands a captured CVPixelBuffer to the encoder (and optionally a local preview) without copying.
@@ -594,42 +606,6 @@ fn feed(source: &NativeVideoSource, preview: Option<&NativeSurface>, meter: &Met
             let _ = p.push(b, frame.timestamp_us as u64);
         }
     }
-}
-
-/// Low data mode: every other camera frame is shrunk to a levelled 160 × 90 gray picture and
-/// sent as is; the preview shows what viewers will draw from it.
-fn feed_low(source: &NativeVideoSource, preview: &NativeSurface, meter: &Meter, pb: *mut std::ffi::c_void, t0: Instant, style: Retro, state: &Mutex<(retro::Levels, u32)>) {
-    let mut st = state.lock().unwrap();
-    st.1 += 1;
-    if st.1 % 2 == 1 {
-        return;
-    }
-    // SAFETY: `pb` is a live 420v CVPixelBuffer during the callback; plane 0 is its luma, locked read-only while read.
-    let mut l = unsafe {
-        if CVPixelBufferLockBaseAddress(pb, 1) != 0 {
-            return;
-        }
-        let (w, h, stride) = (CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb), CVPixelBufferGetBytesPerRowOfPlane(pb, 0));
-        let y = std::slice::from_raw_parts(CVPixelBufferGetBaseAddressOfPlane(pb, 0), stride * h);
-        let l = retro::shrink(y, stride, w, h);
-        CVPixelBufferUnlockBaseAddress(pb, 1);
-        l
-    };
-    st.0.apply(&mut l);
-    drop(st);
-    let (w, h) = (retro::W, retro::H);
-    let mut buf = I420Buffer::new(w, h);
-    let (sy, _, _) = buf.strides();
-    let (py, pu, pv) = buf.data_mut();
-    for (row, src) in l.chunks_exact(w as usize).enumerate() {
-        py[row * sy as usize..][..w as usize].copy_from_slice(src);
-    }
-    pu.fill(128);
-    pv.fill(128);
-    let ts = t0.elapsed().as_micros() as i64;
-    source.capture_frame(&VideoFrame { rotation: VideoRotation::VideoRotation0, timestamp_us: ts, frame_metadata: None, buffer: buf });
-    let _ = preview.push_bytes(retro::render(&l, w, h, style), ts as u64);
-    meter.tick(w, h);
 }
 
 fn on_event(ev: RoomEvent, l: &mut Live, report: &ReportFn) {
@@ -664,7 +640,6 @@ fn on_event(ev: RoomEvent, l: &mut Live, report: &ReportFn) {
                 RemoteTrack::Video(v) => {
                     let surface = NativeSurface::new();
                     let meter = Arc::new(Meter::default());
-                    let low = publication.name().split_once('~').and_then(|(_, k)| Retro::from_key(k));
                     let key = format!("{}:{}", participant.identity(), publication.sid());
                     let tile = Tile {
                         key: key.clone(),
@@ -674,10 +649,10 @@ fn on_event(ev: RoomEvent, l: &mut Live, report: &ReportFn) {
                         local: false,
                         surface: surface.clone(),
                         meter: meter.clone(),
-                        low,
                     };
-                    let task = RT.spawn(pump(v, surface, meter, low));
+                    let task = RT.spawn(pump(v, surface, meter));
                     l.remote.insert(key, (tile, task));
+                    l.apply_watch();
                     report(Report::Tiles(l.tiles()));
                 }
             }
@@ -724,23 +699,12 @@ fn on_event(ev: RoomEvent, l: &mut Live, report: &ReportFn) {
 
 /// Moves decoded frames of one remote track onto a surface: VideoToolbox output stays a
 /// CVPixelBuffer end to end; software-decoded I420 is repacked to NV12 once.
-async fn pump(track: RemoteVideoTrack, surface: NativeSurface, meter: Arc<Meter>, low: Option<Retro>) {
+async fn pump(track: RemoteVideoTrack, surface: NativeSurface, meter: Arc<Meter>) {
     let mut stream = NativeVideoStream::new(track.rtc_track());
     let mut id = 0u64;
     while let Some(frame) = stream.next().await {
         id += 1;
         meter.tick(frame.buffer.width(), frame.buffer.height());
-        if let Some(style) = low {
-            objc2::rc::autoreleasepool(|_| {
-                let i420 = frame.buffer.to_i420();
-                let (w, h) = (i420.width(), i420.height());
-                let (sy, _, _) = i420.strides();
-                let (y, _, _) = i420.data();
-                let l: Vec<u8> = (0..h as usize).flat_map(|r| y[r * sy as usize..][..w as usize].iter().copied()).collect();
-                let _ = surface.push_bytes(retro::render(&l, w, h, style), id);
-            });
-            continue;
-        }
         // webrtc hands the decoded RTCCVPixelBuffer back autoreleased, and tokio threads have
         // no pool of their own: without this every frame (and its IOSurface) lives forever.
         objc2::rc::autoreleasepool(|_| show(&frame.buffer, &surface, id));

@@ -44,9 +44,11 @@ pub fn play(s: Sfx) {
         let mut l = l.borrow_mut();
         let slot = &mut l[s as usize];
         if slot.is_none() {
-            let data = NSData::with_bytes(wav(s));
-            // SAFETY: NSSound is AppKit's sound class; initWithData: takes an NSData and returns nil on bad input.
+            let bytes = wav(s);
+            // SAFETY: the bytes are a static in the binary, so the NSData may borrow them forever;
+            // NSSound's initWithData: takes an NSData and returns nil on bad input.
             *slot = unsafe {
+                let data = NSData::dataWithBytesNoCopy_length_freeWhenDone(std::ptr::NonNull::from(bytes).cast(), bytes.len(), false);
                 let a: Allocated<AnyObject> = msg_send![class!(NSSound), alloc];
                 msg_send![a, initWithData: &*data]
             };
