@@ -202,20 +202,25 @@ fn me_card(s: &State) -> El {
 }
 
 fn member(s: &State, m: &VoiceMember) -> El {
-    let speaking = !m.bot && s.call.speaking.contains(&format!("u{}", m.user_id));
+    let identity = if m.claude { format!("claude-u{}", -m.user_id - 1_000_000) } else { format!("u{}", m.user_id) };
+    let mine = m.claude && -m.user_id - 1_000_000 == s.me_id();
+    let speaking = (!m.bot || m.claude) && (s.call.speaking.contains(&identity) || (mine && s.call.claude_talking));
     let muted = m.muted || m.deafened;
-    let tip = if m.bot { "music-bot".to_owned() } else { format!("{}{}", m.name, if muted { " (muted)" } else { "" }) };
+    let music = m.bot && !m.claude;
+    let label = if music { "music-bot".to_owned() } else { m.name.clone() };
+    let tip = if music { label.clone() } else { format!("{}{}", m.name, if muted { " (muted)" } else { "" }) };
     let orb = el().size(22.0, 22.0).center()
         .child(el().absolute(-3.0, -3.0).size(28.0, 28.0).radius(14.0).border(2.0, GREEN().alpha(if speaking { 1.0 } else { 0.0 }))
             .box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 8.0, spread: 0.0, color: GREEN().alpha(if speaking { 0.55 } else { 0.0 }), inset: false })
             .motion(POP))
         .child(ball(&m.color, 22.0).absolute(0.0, 0.0))
-        .children(m.bot.then(|| icon(&ic::MUSIC, 11.0).color(rgb(0xFFFFFF))));
+        .children((m.bot || m.claude).then(|| icon(if m.claude { &ic::SPARKLES } else { &ic::MUSIC }, 11.0).color(rgb(0xFFFFFF))));
     let mut r = row().key(format!("face-{}-{}", m.user_id, m.bot)).help(tip).w_full().h(30.0).pl(30.0).pr(6.0).gap(8.0).center_y()
         .child(orb)
-        .child(text(if m.bot { "music-bot".to_owned() } else { m.name.clone() }).font(font(12.5, if speaking { 600.0 } else { 500.0 })).color(if speaking { LABEL() } else { SECONDARY() }).grow(1.0).shrink().truncate());
-    if m.bot {
+        .child(text(label).font(font(12.5, if speaking { 600.0 } else { 500.0 })).color(if speaking { LABEL() } else { SECONDARY() }).grow(1.0).shrink().truncate());
+    if music {
         r = r.children((m.user_id != -s.me_id()).then(|| music_level(s)));
+    } else if m.claude {
     } else {
         r = r
             .children(m.screen.then(live_pill))
@@ -264,6 +269,10 @@ fn toolbar(s: &State) -> El {
                 .child(divider())
                 .child(key_button("k-cam", if c.camera { "Stop camera" } else { "Camera" }, &ic::VIDEO, if c.camera { Key::On } else { Key::Off }).on_press(|s: &mut State| crate::toggle_camera(s)))
                 .child(key_button("k-screen", &c.screen.as_ref().map_or("Share screen".to_owned(), |l| format!("Stop sharing · {l}")), &ic::SCREEN, if c.screen.is_some() { Key::On } else { Key::Off }).on_press(|s: &mut State| crate::open_screen_picker(s)))
+                .children(crate::claude_installed().then(|| {
+                    let on = c.claude || s.claude_bridge.is_some();
+                    key_button("k-claude", if on { "Take Claude out" } else { "Bring in Claude" }, &ic::SPARKLES, if on { Key::On } else { Key::Off }).on_press_tx(|s: &mut State, tx| crate::toggle_claude(s, tx))
+                }))
                 .child(key_button("k-music", &c.music.as_ref().map_or("Share music".to_owned(), |l| format!("Stop music · {l}")), &ic::MUSIC, if c.music.is_some() { Key::On } else { Key::Off }).on_press(|s: &mut State| crate::open_music_picker(s)))
                 .child(divider())
                 .child(key_button("k-leave", "Leave call", &ic::LEAVE, Key::Leave).on_press(|s: &mut State| crate::leave_call(s)))

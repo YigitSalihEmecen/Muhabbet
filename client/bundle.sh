@@ -12,6 +12,7 @@ APP="$OUT/Muhabbet.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$HOME/Library/Caches/muhabbet-target/release/muhabbet" "$APP/Contents/MacOS/Muhabbet"
+swiftc -O -parse-as-library -target arm64-apple-macos14.2 bridge/Bridge.swift -o "$APP/Contents/MacOS/ClaudeBridge"
 [ -f client/assets/Muhabbet.icns ] && cp client/assets/Muhabbet.icns "$APP/Contents/Resources/"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -31,7 +32,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>NSMicrophoneUsageDescription</key><string>Muhabbet uses your microphone in voice calls.</string>
   <key>NSCameraReactionEffectGesturesEnabledDefault</key><false/>
   <key>NSCameraUsageDescription</key><string>Muhabbet uses your camera when you turn on video.</string>
-  <key>NSAudioCaptureUsageDescription</key><string>Muhabbet captures one app's audio when you share music.</string>
+  <key>NSAudioCaptureUsageDescription</key><string>Muhabbet captures one app's audio when you share music or bring Claude into a call.</string>
 </dict>
 </plist>
 PLIST

@@ -8,7 +8,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "7619fbded72a0f3d45666
 rune-fx = { git = "https://github.com/anomalyco/rune", rev = "7619fbded72a0f3d456662fe2c94f49c06ad8715" }
 wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "metal"] }
 livekit = { version = "0.12.2" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "io-util"] }
 tokio-tungstenite = "0.28"
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }

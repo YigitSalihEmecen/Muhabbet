@@ -1,4 +1,5 @@
 mod api;
+mod bridge;
 mod call;
 mod denoise;
 mod capture;
@@ -119,6 +120,8 @@ pub struct CallUi {
     pub camera: bool,
     pub screen: Option<String>,
     pub music: Option<String>,
+    pub claude: bool,
+    pub claude_talking: bool,
     pub tiles: Vec<call::Tile>,
     pub quality: HashMap<String, String>,
     pub speaking: HashSet<String>,
@@ -177,6 +180,8 @@ pub struct State {
     /// How far the picture-in-picture is being dragged from its corner.
     pub pip_drag: Option<[f32; 2]>,
     pub full_cams_hidden: bool,
+    /// The bridge helper's stdin while it runs: dropping it tells the helper to undo and exit.
+    pub claude_bridge: Option<std::process::ChildStdin>,
     pub chat_hidden: bool,
     pub ink: Vec<ink::Stroke>,
     pub ink_seq: u32,
@@ -245,6 +250,7 @@ impl State {
             pip_corner: 3,
             pip_drag: None,
             full_cams_hidden: false,
+            claude_bridge: None,
             chat_hidden: false,
             ink: vec![],
             ink_seq: 0,
@@ -300,7 +306,7 @@ impl State {
         let c = &self.call;
         self.ws_send(serde_json::json!({
             "t": "voice_state", "muted": c.muted || c.deafened, "deafened": c.deafened,
-            "video": c.camera, "screen": c.screen.is_some(), "music": c.music.is_some(),
+            "video": c.camera, "screen": c.screen.is_some(), "music": c.music.is_some(), "claude": c.claude,
         }));
     }
 
@@ -373,6 +379,7 @@ fn enter(s: &mut State, session: Session, user: User, _tx: &mut Tx) {
     s.screen = Screen::Main;
     s.shimmer();
     let h = s.handle.clone();
+    bridge::listen(h.clone());
     s.ws = Some(session.connect(move |ev| h.update(move |s, tx| on_event(s, ev, tx))));
     let c = session.clone();
     s.session = Some(session);
@@ -453,7 +460,7 @@ fn on_event(s: &mut State, ev: Event, tx: &mut Tx) {
         Event::Voice { channel_id, members } => {
             if s.call.channel == Some(channel_id) {
                 let me = s.me_id();
-                let others = |v: &[VoiceMember]| v.iter().filter(|m| !m.bot && m.user_id != me).map(|m| m.user_id).collect::<HashSet<_>>();
+                let others = |v: &[VoiceMember]| v.iter().filter(|m| !m.bot && !m.claude && m.user_id != me).map(|m| m.user_id).collect::<HashSet<_>>();
                 let (before, after) = (others(s.voice.get(&channel_id).map_or(&[][..], |v| v)), others(&members));
                 if after.difference(&before).next().is_some() {
                     sfx::play(sfx::Sfx::Join);
@@ -543,8 +550,8 @@ fn recolor(s: &mut State, u: &User) {
     for m in s.messages.values_mut().flatten().filter(|m| m.author.id == u.id) {
         m.author.color = u.color.clone();
     }
-    if s.me.as_ref().is_some_and(|me| me.id == u.id) {
-        s.me = Some(u.clone());
+    if let Some(me) = s.me.as_mut().filter(|me| me.id == u.id) {
+        me.color = u.color.clone();
     }
 }
 
@@ -780,7 +787,7 @@ pub fn join(s: &mut State, channel: i64, tx: &mut Tx) {
     let Some(c) = s.session.clone() else { return };
     s.call.joining = Some(channel);
     let (me, mic, speaker) = (s.me_id(), s.cfg.mic.clone(), s.cfg.speaker.clone());
-    s.spawn(async move { c.voice_token(channel, false).await }, move |s, r, tx| match r {
+    s.spawn(async move { c.voice_token(channel, "token").await }, move |s, r, tx| match r {
         Ok(t) => call::send(call::Cmd::Join { channel, me, url: t.url, token: t.token, mic, speaker }),
         Err(e) => {
             s.call.joining = None;
@@ -825,6 +832,7 @@ pub fn set_watch(s: &mut State, keys: Option<HashSet<String>>) {
 }
 
 pub fn leave_call(s: &mut State) {
+    s.claude_bridge = None;
     s.rejoin = None;
     if s.call.channel.is_some() || s.call.joining.is_some() {
         call::send(call::Cmd::Leave);
@@ -890,6 +898,61 @@ pub fn start_screen(s: &mut State) {
     call::send(call::Cmd::Screen(Some(call::ScreenOpts { src, height: RESOLUTIONS[s.cfg.res].1, fps: FRAMERATES[s.cfg.fps] })));
 }
 
+/// Puts the Claude desktop app's voice in the call. `mic` names the microphone you speak into:
+/// the bridge is about to make its own device the system default, so ours is pinned first.
+pub fn claude_on(s: &mut State, mic: &str) -> Result<(), String> {
+    let (Some(c), Some(ch)) = (s.session.clone(), s.call.channel) else { return Err("join a voice channel first".into()) };
+    // Never the "default (…)" entry: the default input is about to become the Claude feed.
+    let named = |n: &str| n == mic || (!n.starts_with("default") && n.contains(mic));
+    if let Some((id, _)) = s.mics.iter().find(|(_, n)| n == mic).or_else(|| s.mics.iter().find(|(_, n)| named(n))) {
+        call::send(call::Cmd::Mic(id.clone()));
+    }
+    s.spawn(async move { c.voice_token(ch, "claude-token").await }, |s, r, tx| match r {
+        Ok(t) => call::send(call::Cmd::Claude(Some((t.url, t.token)))),
+        Err(e) => s.toast(e, tx),
+    });
+    Ok(())
+}
+
+pub fn claude_off(_: &mut State) {
+    call::send(call::Cmd::Claude(None));
+}
+
+/// Whether this Mac has the Claude desktop app, whose voice mode the Claude button brings in.
+pub fn claude_installed() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| ["/Applications/Claude.app", &format!("{}/Applications/Claude.app", std::env::var("HOME").unwrap_or_default())].iter().any(|p| std::path::Path::new(p).exists()))
+}
+
+/// Starts or stops the bridge helper bundled next to this binary (see bridge/Bridge.swift).
+pub fn toggle_claude(s: &mut State, tx: &mut Tx) {
+    if s.claude_bridge.take().is_some() || s.call.claude {
+        call::send(call::Cmd::Claude(None));
+        return;
+    }
+    let helper = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("ClaudeBridge")));
+    let spawned = helper.ok_or_else(|| "the Claude bridge is missing from this build".to_owned()).and_then(|p| {
+        std::process::Command::new(p).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().map_err(|e| e.to_string())
+    });
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(e) => return s.toast(format!("Couldn't start the Claude bridge: {e}"), tx),
+    };
+    s.claude_bridge = child.stdin.take();
+    let (h, out) = (s.handle.clone(), child.stdout.take());
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in out.into_iter().flat_map(|o| std::io::BufReader::new(o).lines().map_while(Result::ok)) {
+            if let Some(e) = line.strip_prefix("err ") {
+                let e = e.to_owned();
+                h.update(move |s, tx| s.toast(format!("Claude couldn't join: {e}"), tx));
+            }
+        }
+        let _ = child.wait();
+        h.update(|s, _| s.claude_bridge = None);
+    });
+}
+
 pub fn open_music_picker(s: &mut State) {
     if s.call.music.is_some() {
         call::send(call::Cmd::Music(None));
@@ -908,7 +971,7 @@ pub fn start_music(s: &mut State, tx: &mut Tx) {
     let Some(app) = s.pick.and_then(|i| s.apps.as_ref().ok()?.get(i).cloned()) else { return };
     let (Some(c), Some(ch)) = (s.session.clone(), s.call.channel) else { return };
     s.modal = Modal::None;
-    s.spawn(async move { c.voice_token(ch, true).await }, move |s, r, tx| match r {
+    s.spawn(async move { c.voice_token(ch, "music-token").await }, move |s, r, tx| match r {
         Ok(t) => call::send(call::Cmd::Music(Some((app, t.url, t.token)))),
         Err(e) => s.toast(e, tx),
     });
@@ -989,6 +1052,12 @@ fn on_call(s: &mut State, r: call::Report, tx: &mut Tx) {
         }
         Music(v) => {
             s.call.music = v;
+            s.send_voice_state();
+        }
+        ClaudeTalking(on) => s.call.claude_talking = on && s.call.claude,
+        Claude(on) => {
+            s.call.claude = on;
+            s.call.claude_talking &= on;
             s.send_voice_state();
         }
         Camera(on) => {

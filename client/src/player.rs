@@ -47,6 +47,7 @@ unsafe extern "C" {
     fn AudioQueueStart(q: Aq, at: *const c_void) -> i32;
     fn AudioQueueDispose(q: Aq, immediate: u8) -> i32;
     fn AudioQueueSetParameter(q: Aq, id: u32, value: f32) -> i32;
+    fn AudioQueueSetProperty(q: Aq, id: u32, data: *const c_void, size: u32) -> i32;
 }
 
 type Queue = Mutex<VecDeque<i16>>;
@@ -79,7 +80,8 @@ unsafe impl Send for Player {}
 unsafe impl Sync for Player {}
 
 impl Player {
-    pub fn new(volume: f32) -> Result<Player, String> {
+    /// `device`: a Core Audio device UID to play to instead of the default output.
+    pub fn new(volume: f32, device: Option<&str>) -> Result<Player, String> {
         let fmt = Asbd {
             sample_rate: RATE,
             format_id: u32::from_be_bytes(*b"lpcm"),
@@ -98,6 +100,16 @@ impl Player {
             let st = AudioQueueNewOutput(&fmt, pull, Arc::as_ptr(&queue) as *mut c_void, std::ptr::null(), std::ptr::null(), 0, &mut aq);
             if st != 0 {
                 return Err(format!("AudioQueueNewOutput: {st}"));
+            }
+            if let Some(uid) = device {
+                let uid = objc2_core_foundation::CFString::from_str(uid);
+                let ptr: *const objc2_core_foundation::CFString = &*uid;
+                // kAudioQueueProperty_CurrentDevice takes a CFStringRef.
+                let st = AudioQueueSetProperty(aq, u32::from_be_bytes(*b"aqcd"), &ptr as *const _ as *const c_void, size_of::<*const c_void>() as u32);
+                if st != 0 {
+                    AudioQueueDispose(aq, 1);
+                    return Err(format!("{uid} isn't available ({st})"));
+                }
             }
             for _ in 0..3 {
                 let mut b = std::ptr::null_mut();

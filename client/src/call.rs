@@ -45,12 +45,16 @@ pub enum Cmd {
     MusicVolume(f32),
     Screen(Option<ScreenOpts>),
     Music(Option<(capture::AudioApp, String, String)>),
+    /// The Claude desktop app's voice, joined as a "Claude" seat (url, token).
+    Claude(Option<(String, String)>),
     Mic(String),
     Speaker(String),
     Devices,
     /// A drawing packet (see `ink.rs`) for everyone in the call.
     Ink(Vec<u8>),
     Stats(tokio::sync::oneshot::Sender<Option<Net>>),
+    /// Stops (true) or restarts (false) mic capture, so a default-input change doesn't hit webrtc mid-capture.
+    Hold(bool, tokio::sync::oneshot::Sender<String>),
     /// Whether anyone can see the window. While nobody can, the server stops sending us video
     /// at all, so nothing is received or decoded for a picture no one is looking at.
     Visible(bool),
@@ -129,6 +133,10 @@ pub enum Report {
     Speaking(Vec<String>),
     Screen(Option<String>),
     Music(Option<String>),
+    Claude(bool),
+    /// Your own Claude seat started or stopped talking (you don't subscribe to it, so the call's
+    /// speaker list leaves it out for you).
+    ClaudeTalking(bool),
     Camera(bool),
     Devices { mics: Vec<(String, String)>, speakers: Vec<(String, String)> },
     Ink { from: String, data: Arc<Vec<u8>> },
@@ -164,7 +172,83 @@ struct Live {
     players: HashMap<String, (Arc<Player>, tokio::task::JoinHandle<()>)>,
     local: Vec<Tile>,
     bot: String,
+    claude: Option<(capture::AppAudio, Room)>,
+    claude_id: String,
+    /// While Claude is in: each person's voice, also played into the feed device Claude listens to.
+    feeds: Option<HashMap<String, (Arc<Player>, tokio::task::JoinHandle<()>)>>,
     watch: Option<HashSet<String>>,
+}
+
+pub const CLAUDE_BUNDLE: &str = "com.anthropic.claudefordesktop";
+/// BlackHole 2ch: the Claude bridge makes it the default mic and adds your own voice to it.
+pub const FEED_DEVICE: &str = "BlackHole2ch_UID";
+
+/// A person in the call: not a music-bot or anyone's Claude seat.
+fn is_person(identity: &str) -> bool {
+    !is_bot(identity) && !identity.starts_with("claude-")
+}
+
+fn voice_feed(track: &RemoteAudioTrack) -> Option<(Arc<Player>, tokio::task::JoinHandle<()>)> {
+    let player = Arc::new(Player::new(1.0, Some(FEED_DEVICE)).ok()?);
+    let mut stream = NativeAudioStream::new(track.rtc_track(), 48_000, 2);
+    let p = player.clone();
+    Some((player, RT.spawn(async move {
+        while let Some(frame) = stream.next().await {
+            p.push(&frame.data);
+        }
+    })))
+}
+
+fn stop_feeds(l: &mut Live) {
+    for (_, (_, task)) in l.feeds.take().into_iter().flatten() {
+        task.abort();
+    }
+}
+static CLAUDE_PEAK: AtomicU32 = AtomicU32::new(0);
+
+/// The loudest sample the Claude seat captured since the last call (0 to 1).
+pub fn claude_peak() -> f32 {
+    f32::from_bits(CLAUDE_PEAK.swap(0, Relaxed))
+}
+
+/// Joins a bot seat with `token` and publishes one app's audio on it, captured by a process tap.
+async fn app_seat(url: &str, token: &str, app: &capture::AudioApp, name: &str, processing: AudioSourceOptions, opts: TrackPublishOptions) -> Result<((capture::AppAudio, Room), mpsc::UnboundedReceiver<RoomEvent>), String> {
+    let mut ro = RoomOptions::default();
+    ro.auto_subscribe = false;
+    let (bot, events) = Room::connect(url, token, ro).await.map_err(|e| e.to_string())?;
+    let (ftx, mut frx) = mpsc::channel::<Vec<i16>>(64);
+    let metered = name == "claude";
+    let (stream, rate) = capture::app_audio(app, Arc::new(move |left, right| {
+        let n = left.len().min(right.len());
+        if metered {
+            let peak = left.iter().chain(right).fold(0f32, |m, v| m.max(v.abs()));
+            CLAUDE_PEAK.fetch_max(peak.to_bits(), Relaxed);
+        }
+        let mut out = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            out.push((left[i].clamp(-1.0, 1.0) * 32767.0) as i16);
+            out.push((right[i].clamp(-1.0, 1.0) * 32767.0) as i16);
+        }
+        let _ = ftx.try_send(out);
+    }))?;
+    let source = NativeAudioSource::new(processing, rate, 2, 200);
+    let track = LocalAudioTrack::create_audio_track(name, RtcAudioSource::Native(source.clone()));
+    bot.local_participant().publish_track(LocalTrack::Audio(track), opts).await.map_err(|e| e.to_string())?;
+    let per = (rate / 100) as usize;
+    RT.spawn(async move {
+        let mut pending: Vec<i16> = Vec::with_capacity(per * 8);
+        while let Some(chunk) = frx.recv().await {
+            pending.extend_from_slice(&chunk);
+            while pending.len() >= per * 2 {
+                let data: Vec<i16> = pending.drain(..per * 2).collect();
+                let frame = AudioFrame { data: data.into(), sample_rate: rate, num_channels: 2, samples_per_channel: per as u32 };
+                if source.capture_frame(&frame).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    Ok(((stream, bot), events))
 }
 
 fn is_bot(identity: &str) -> bool {
@@ -267,6 +351,11 @@ async fn teardown(mut l: Live) {
         drop(s);
         let _ = bot.close().await;
     }
+    if let Some((s, bot)) = l.claude.take() {
+        drop(s);
+        let _ = bot.close().await;
+    }
+    stop_feeds(&mut l);
     let _ = l.room.close().await;
     drop(l.audio);
 }
@@ -326,6 +415,9 @@ async fn handle(cmd: Cmd, live: &mut Option<Live>, events: &mut Option<mpsc::Unb
                 players: HashMap::new(),
                 local: vec![],
                 bot: format!("music-u{me}"),
+                claude: None,
+                claude_id: format!("claude-u{me}"),
+                feeds: None,
                 watch: None,
             };
             for p in l.room.remote_participants().values() {
@@ -348,6 +440,7 @@ async fn handle(cmd: Cmd, live: &mut Option<Live>, events: &mut Option<mpsc::Unb
             report(Report::Tiles(vec![]));
             report(Report::Screen(None));
             report(Report::Music(None));
+            report(Report::Claude(false));
             report(Report::Camera(false));
             report(Report::Left(None));
         }
@@ -477,12 +570,64 @@ async fn handle(cmd: Cmd, live: &mut Option<Live>, events: &mut Option<mpsc::Unb
                 let _ = l.room.local_participant().publish_data(packet).await;
             }
         }
+        Cmd::Hold(hold, reply) => {
+            let r = match live.as_ref() {
+                Some(l) if hold => l.audio.stop_recording(),
+                Some(l) => l.audio.start_recording(),
+                None => Ok(()),
+            };
+            let _ = reply.send(r.map_or_else(|e| format!("err {e}"), |_| "ok".into()));
+        }
         Cmd::Stats(reply) => {
             let net = match live.as_ref() {
                 Some(l) => l.room.get_stats().await.ok().map(|st| net_of(st.publisher_stats.iter().chain(&st.subscriber_stats))),
                 None => None,
             };
             let _ = reply.send(net);
+        }
+        Cmd::Claude(seat) => {
+            let Some(l) = live.as_mut() else { return Ok(()) };
+            if let Some((s, bot)) = l.claude.take() {
+                drop(s);
+                let _ = bot.close().await;
+            }
+            stop_feeds(l);
+            let Some((url, token)) = seat else {
+                report(Report::Claude(false));
+                return Ok(());
+            };
+            let app = capture::AudioApp { pid: -1, name: "Claude".into(), bundle: CLAUDE_BUNDLE.into() };
+            let off = AudioSourceOptions { echo_cancellation: false, noise_suppression: false, auto_gain_control: false };
+            let opts = TrackPublishOptions {
+                source: TrackSource::Microphone,
+                dtx: true,
+                red: true,
+                audio_encoding: Some(AudioEncoding { max_bitrate: 48_000 }),
+                ..Default::default()
+            };
+            let (seat, mut events) = app_seat(&url, &token, &app, "claude", off, opts).await.map_err(|e| format!("Claude couldn't join: {e}"))?;
+            let (me, talk) = (l.claude_id.clone(), report.clone());
+            RT.spawn(async move {
+                while let Some(ev) = events.recv().await {
+                    if let RoomEvent::ActiveSpeakersChanged { speakers } = ev {
+                        talk(Report::ClaudeTalking(speakers.iter().any(|p| p.identity().as_str() == me)));
+                    }
+                }
+            });
+            l.claude = Some(seat);
+            let mut feeds = HashMap::new();
+            for (id, p) in l.room.remote_participants() {
+                if !is_person(id.as_str()) {
+                    continue;
+                }
+                for (sid, publication) in p.track_publications() {
+                    if let Some(RemoteTrack::Audio(a)) = publication.track() {
+                        feeds.extend(voice_feed(&a).map(|f| (sid.to_string(), f)));
+                    }
+                }
+            }
+            l.feeds = Some(feeds);
+            report(Report::Claude(true));
         }
         Cmd::Music(opts) => {
             let Some(l) = live.as_mut() else { return Ok(()) };
@@ -494,22 +639,7 @@ async fn handle(cmd: Cmd, live: &mut Option<Live>, events: &mut Option<mpsc::Unb
                 report(Report::Music(None));
                 return Ok(());
             };
-            let mut ro = RoomOptions::default();
-            ro.auto_subscribe = false;
-            let (bot, _rx) = Room::connect(&url, &token, ro).await.map_err(|e| format!("music-bot couldn't join: {e}"))?;
-            let (ftx, mut frx) = mpsc::channel::<Vec<i16>>(64);
-            let (stream, rate) = capture::app_audio(&app, Arc::new(move |left, right| {
-                let n = left.len().min(right.len());
-                let mut out = Vec::with_capacity(n * 2);
-                for i in 0..n {
-                    out.push((left[i].clamp(-1.0, 1.0) * 32767.0) as i16);
-                    out.push((right[i].clamp(-1.0, 1.0) * 32767.0) as i16);
-                }
-                let _ = ftx.try_send(out);
-            }))?;
             let off = AudioSourceOptions { echo_cancellation: false, noise_suppression: false, auto_gain_control: false };
-            let source = NativeAudioSource::new(off, rate, 2, 200);
-            let track = LocalAudioTrack::create_audio_track("music", RtcAudioSource::Native(source.clone()));
             let opts = TrackPublishOptions {
                 source: TrackSource::ScreenshareAudio,
                 dtx: false,
@@ -517,21 +647,7 @@ async fn handle(cmd: Cmd, live: &mut Option<Live>, events: &mut Option<mpsc::Unb
                 audio_encoding: Some(AudioEncoding { max_bitrate: 128_000 }),
                 ..Default::default()
             };
-            bot.local_participant().publish_track(LocalTrack::Audio(track), opts).await.map_err(|e| e.to_string())?;
-            let per = (rate / 100) as usize;
-            RT.spawn(async move {
-                let mut pending: Vec<i16> = Vec::with_capacity(per * 8);
-                while let Some(chunk) = frx.recv().await {
-                    pending.extend_from_slice(&chunk);
-                    while pending.len() >= per * 2 {
-                        let data: Vec<i16> = pending.drain(..per * 2).collect();
-                        let frame = AudioFrame { data: data.into(), sample_rate: rate, num_channels: 2, samples_per_channel: per as u32 };
-                        if source.capture_frame(&frame).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-            });
+            let ((stream, bot), _) = app_seat(&url, &token, &app, "music", off, opts).await.map_err(|e| format!("music-bot couldn't join: {e}"))?;
             l.music = Some((stream, bot));
             report(Report::Music(Some(app.name)));
         }
@@ -611,14 +727,15 @@ fn feed(source: &NativeVideoSource, preview: Option<&NativeSurface>, meter: &Met
 fn on_event(ev: RoomEvent, l: &mut Live, report: &ReportFn) {
     match ev {
         RoomEvent::TrackSubscribed { track, publication, participant } => {
-            if participant.identity().as_str() == l.bot {
+            // Your own bots are already playing on this Mac; hearing them again would echo.
+            if participant.identity().as_str() == l.bot || participant.identity().as_str() == l.claude_id {
                 publication.set_subscribed(false);
                 return;
             }
             match track {
                 RemoteTrack::Audio(a) if is_bot(participant.identity().as_str()) => {
                     // Muted in webrtc's mixer, played on our own queue at this listener's level.
-                    let Ok(player) = Player::new(if l.deaf { 0.0 } else { music_volume() }) else { return };
+                    let Ok(player) = Player::new(if l.deaf { 0.0 } else { music_volume() }, None) else { return };
                     let player = Arc::new(player);
                     a.disable();
                     let mut stream = NativeAudioStream::new(a.rtc_track(), 48_000, 2);
@@ -632,7 +749,10 @@ fn on_event(ev: RoomEvent, l: &mut Live, report: &ReportFn) {
                         old.abort();
                     }
                 }
-                RemoteTrack::Audio(_) => {
+                RemoteTrack::Audio(a) => {
+                    if let Some(feeds) = l.feeds.as_mut().filter(|_| is_person(participant.identity().as_str())) {
+                        feeds.extend(voice_feed(&a).map(|f| (publication.sid().to_string(), f)));
+                    }
                     if l.deaf {
                         publication.set_enabled(false);
                     }
@@ -664,6 +784,9 @@ fn on_event(ev: RoomEvent, l: &mut Live, report: &ReportFn) {
         }
         RoomEvent::TrackUnsubscribed { publication, participant, .. } => {
             if let Some((_, task)) = l.players.remove(&publication.sid().to_string()) {
+                task.abort();
+            }
+            if let Some((_, task)) = l.feeds.as_mut().and_then(|f| f.remove(&publication.sid().to_string())) {
                 task.abort();
             }
             if let Some((_, task)) = l.remote.remove(&format!("{}:{}", participant.identity(), publication.sid())) {

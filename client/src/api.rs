@@ -55,6 +55,9 @@ pub struct VoiceMember {
     pub video: bool,
     pub screen: bool,
     pub bot: bool,
+    /// A Claude seat (its owner is `-user_id - 1_000_000`), not a music-bot.
+    #[serde(default)]
+    pub claude: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -209,8 +212,8 @@ impl Session {
         format!("{}{url}?t={}", self.base, self.token)
     }
 
-    pub async fn voice_token(&self, channel: i64, music: bool) -> Result<VoiceToken, String> {
-        let kind = if music { "music-token" } else { "token" };
+    /// `kind`: "token" for you, "music-token" or "claude-token" for a bot seat beside you.
+    pub async fn voice_token(&self, channel: i64, kind: &str) -> Result<VoiceToken, String> {
         self.json(self.req(reqwest::Method::POST, &format!("/api/voice/{channel}/{kind}"))).await
     }
 
