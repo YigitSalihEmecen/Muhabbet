@@ -1,28 +1,35 @@
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
-use axum::extract::ws::{Message as WsMsg, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{Message as WsMsg, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, Request, State};
 use axum::http::{header, request::Parts, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use http_body_util::BodyExt;
 use parking_lot::Mutex;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use tokio::sync::mpsc::{channel, Sender};
+use tokio::sync::Notify;
 use tower::ServiceExt;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::services::ServeFile;
 
 const MAX_FILE: usize = 200 * 1024 * 1024;
+/// Events one socket may have waiting. A client further behind than this is cut loose and
+/// catches up when it reconnects, so one stalled connection can never grow the server's memory.
+const QUEUE: usize = 256;
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const BACKUPS_KEPT: usize = 7;
+const DAY_MS: i64 = 86_400_000;
 const NAME_SET: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.');
 
 #[derive(Serialize, Clone)]
@@ -70,8 +77,18 @@ struct Voice {
 
 struct Sock {
     user: User,
-    tx: UnboundedSender<String>,
+    tx: Sender<Utf8Bytes>,
+    kick: Arc<Notify>,
     voice: Option<Voice>,
+}
+
+impl Sock {
+    fn push(&self, m: Utf8Bytes) {
+        if self.tx.try_send(m).is_err() {
+            tracing::warn!("dropping stalled socket of {}", self.user.name);
+            self.kick.notify_one();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -112,9 +129,9 @@ impl Hub {
     }
 
     fn bcast(&self, v: &Value) {
-        let s = v.to_string();
+        let s = Utf8Bytes::from(v.to_string());
         for k in self.socks.values() {
-            let _ = k.tx.send(s.clone());
+            k.push(s.clone());
         }
     }
 
@@ -249,7 +266,7 @@ impl FromRequestParts<Arc<App>> for Auth {
 
 fn init_db(db: &Connection) -> rusqlite::Result<Vec<Channel>> {
     db.execute_batch(
-        "pragma journal_mode = wal; pragma synchronous = normal;
+        "pragma journal_mode = wal; pragma synchronous = normal; pragma busy_timeout = 5000;
          create table if not exists users (id integer primary key, name text not null, name_lc text not null unique, pw text not null, created_at integer not null);
          create table if not exists sessions (token text primary key, user_id integer not null references users(id) on delete cascade);
          create table if not exists channels (id integer primary key, name text not null, kind text not null);
@@ -271,6 +288,14 @@ fn init_db(db: &Connection) -> rusqlite::Result<Vec<Channel>> {
     if db.prepare("select color from users limit 0").is_err() {
         db.execute_batch("alter table users add column color text")?;
     }
+    if db.prepare("select nonce from messages limit 0").is_err() {
+        db.execute_batch("alter table messages add column nonce text")?;
+    }
+    db.execute_batch(
+        "create unique index if not exists messages_nonce on messages (user_id, nonce);
+         create table if not exists message_ids (top integer not null);
+         insert into message_ids select 0 where not exists (select 1 from message_ids);",
+    )?;
     let mut st = db.prepare("select id, name, kind from channels order by id")?;
     let v = st.query_map([], |r| Ok(Channel { id: r.get(0)?, name: r.get(1)?, kind: r.get(2)? }))?.collect();
     v
@@ -437,12 +462,18 @@ async fn list_messages(State(a): State<Arc<App>>, _: Auth, Path(ch): Path<i64>, 
     Ok(Json(v))
 }
 
+/// Ids only ever grow, even past a deleted newest message: clients tell messages apart by id.
+const NEW_MSG_SQL: &str = "insert into messages (id, channel_id, user_id, text, created_at, nonce)
+    select max(top, coalesce((select max(id) from messages), 0)) + 1, ?1, ?2, ?3, ?4, ?5 from message_ids";
+
 #[derive(Deserialize)]
 struct NewMsg {
     #[serde(default)]
     text: String,
     #[serde(default)]
     attachments: Vec<String>,
+    /// Chosen by the client per message, so a retry after a lost reply is not posted twice.
+    nonce: Option<String>,
 }
 
 async fn post_message(State(a): State<Arc<App>>, Auth(u): Auth, Path(ch): Path<i64>, Json(b): Json<NewMsg>) -> Res<Json<Message>> {
@@ -453,13 +484,19 @@ async fn post_message(State(a): State<Arc<App>>, Auth(u): Auth, Path(ch): Path<i
     if b.text.trim().is_empty() && b.attachments.is_empty() {
         return Err(ApiErr::bad("message is empty"));
     }
+    if b.nonce.as_ref().is_some_and(|n| n.is_empty() || n.len() > 64) {
+        return Err(ApiErr::bad("bad nonce"));
+    }
     let msg = {
         let mut db = a.db.lock();
+        if let Some(n) = &b.nonce {
+            let sent = query_messages(&db, &format!("{MSG_SQL} where m.user_id = ?1 and m.nonce = ?2"), params![u.id, n])?;
+            if let Some(m) = sent.into_iter().next() {
+                return Ok(Json(m));
+            }
+        }
         let tx = db.transaction()?;
-        tx.execute(
-            "insert into messages (channel_id, user_id, text, created_at) values (?1, ?2, ?3, ?4)",
-            params![ch, u.id, b.text, now_ms()],
-        )?;
+        tx.execute(NEW_MSG_SQL, params![ch, u.id, b.text, now_ms(), b.nonce])?;
         let id = tx.last_insert_rowid();
         for f in &b.attachments {
             let n = tx.execute(
@@ -475,6 +512,31 @@ async fn post_message(State(a): State<Arc<App>>, Auth(u): Auth, Path(ch): Path<i
     };
     a.hub.lock().bcast(&json!({"t": "message", "message": msg}));
     Ok(Json(msg))
+}
+
+/// Removes a message its author owns and returns the ids of the files that went with it.
+fn remove_message(db: &mut Connection, ch: i64, id: i64, uid: i64) -> Res<Vec<String>> {
+    let tx = db.transaction()?;
+    let author: Option<i64> =
+        tx.query_row("select user_id from messages where id = ?1 and channel_id = ?2", params![id, ch], |r| r.get(0)).optional()?;
+    if author.ok_or_else(ApiErr::nf)? != uid {
+        return Err(ApiErr::new(StatusCode::FORBIDDEN, "not your message"));
+    }
+    let files: Vec<String> = tx.prepare("select id from files where message_id = ?1")?.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    tx.execute("delete from files where message_id = ?1", [id])?;
+    tx.execute("update message_ids set top = max(top, ?1)", [id])?;
+    tx.execute("delete from messages where id = ?1", [id])?;
+    tx.commit()?;
+    Ok(files)
+}
+
+async fn delete_message(State(a): State<Arc<App>>, Auth(u): Auth, Path((ch, id)): Path<(i64, i64)>) -> Res<StatusCode> {
+    let files = remove_message(&mut a.db.lock(), ch, id, u.id)?;
+    for f in files {
+        let _ = tokio::fs::remove_file(a.files.join(f)).await;
+    }
+    a.hub.lock().bcast(&json!({"t": "message_deleted", "channel_id": ch, "id": id}));
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn upload(State(a): State<Arc<App>>, Auth(u): Auth, req: Request) -> Res<Json<Attachment>> {
@@ -497,7 +559,7 @@ async fn upload(State(a): State<Arc<App>>, Auth(u): Auth, req: Request) -> Res<J
         .unwrap_or("application/octet-stream")
         .to_string();
     let id = hex(&rand::random::<[u8; 8]>());
-    let path = a.files.join(&id);
+    let path = a.files.join(format!("{id}.part"));
     let fail = |m: &'static str| ApiErr::new(StatusCode::INTERNAL_SERVER_ERROR, m);
     let mut f = tokio::fs::File::create(&path).await.map_err(|_| fail("cannot store file"))?;
     let mut size = 0u64;
@@ -509,10 +571,12 @@ async fn upload(State(a): State<Arc<App>>, Auth(u): Auth, req: Request) -> Res<J
                 f.write_all(&d).await.map_err(|_| fail("cannot store file"))?;
             }
         }
-        f.flush().await.map_err(|_| fail("cannot store file"))
+        f.sync_all().await.map_err(|_| fail("cannot store file"))?;
+        tokio::fs::rename(&path, a.files.join(&id)).await.map_err(|_| fail("cannot store file"))
     }
     .await;
     drop(f);
+    let stored = a.files.join(&id);
     if let Err(e) = res {
         let _ = tokio::fs::remove_file(&path).await;
         return Err(e);
@@ -522,7 +586,7 @@ async fn upload(State(a): State<Arc<App>>, Auth(u): Auth, req: Request) -> Res<J
         params![id, name, size as i64, mime, u.id],
     );
     if let Err(e) = ins {
-        let _ = tokio::fs::remove_file(&path).await;
+        let _ = tokio::fs::remove_file(&stored).await;
         return Err(e.into());
     }
     Ok(Json(attachment(id, name, size as i64, mime)))
@@ -602,16 +666,17 @@ async fn ws(State(a): State<Arc<App>>, Query(q): Query<HashMap<String, String>>,
 }
 
 async fn run_ws(a: Arc<App>, user: User, mut s: WebSocket) {
-    let (tx, mut rx) = unbounded_channel::<String>();
+    let (tx, mut rx) = channel::<Utf8Bytes>(QUEUE);
+    let kick = Arc::new(Notify::new());
     let id = {
         let mut h = a.hub.lock();
         let id = h.next;
         h.next += 1;
         let first = !h.socks.values().any(|k| k.user.id == user.id);
-        h.socks.insert(id, Sock { user: user.clone(), tx: tx.clone(), voice: None });
+        h.socks.insert(id, Sock { user: user.clone(), tx: tx.clone(), kick: kick.clone(), voice: None });
         let voice: serde_json::Map<String, Value> =
             a.channels.iter().filter(|c| c.kind == "voice").map(|c| (c.id.to_string(), json!(h.members(c.id)))).collect();
-        let _ = tx.send(json!({"t": "hello", "user": user, "online": h.online(), "voice": voice}).to_string());
+        let _ = tx.try_send(json!({"t": "hello", "user": user, "online": h.online(), "voice": voice}).to_string().into());
         if first {
             h.bcast_online();
         }
@@ -621,14 +686,15 @@ async fn run_ws(a: Arc<App>, user: User, mut s: WebSocket) {
     let mut seen = Instant::now();
     loop {
         tokio::select! {
-            Some(m) = rx.recv() => if s.send(WsMsg::Text(m.into())).await.is_err() { break },
+            Some(m) = rx.recv() => if !matches!(tokio::time::timeout(SEND_TIMEOUT, s.send(WsMsg::Text(m))).await, Ok(Ok(()))) { break },
+            _ = kick.notified() => break,
             r = s.recv() => match r {
                 Some(Ok(WsMsg::Text(t))) => { seen = Instant::now(); on_frame(&a, id, &t); }
                 Some(Ok(WsMsg::Close(_))) | Some(Err(_)) | None => break,
                 Some(Ok(_)) => seen = Instant::now(),
             },
             _ = tick.tick() => {
-                if seen.elapsed() > Duration::from_secs(60) || s.send(WsMsg::Ping(Default::default())).await.is_err() { break }
+                if seen.elapsed() > Duration::from_secs(60) || !matches!(tokio::time::timeout(SEND_TIMEOUT, s.send(WsMsg::Ping(Default::default()))).await, Ok(Ok(()))) { break }
             }
         }
     }
@@ -652,7 +718,17 @@ fn on_frame(a: &App, id: u64, text: &str) {
     let mut touched = vec![];
     match v.get("t").and_then(Value::as_str) {
         Some("ping") => {
-            let _ = h.socks[&id].tx.send(json!({"t": "pong"}).to_string());
+            h.socks[&id].push(json!({"t": "pong"}).to_string().into());
+        }
+        Some("typing") => {
+            let Some(ch) = v.get("channel_id").and_then(Value::as_i64) else { return };
+            if !a.channels.iter().any(|c| c.id == ch) {
+                return;
+            }
+            let m = Utf8Bytes::from(json!({"t": "typing", "channel_id": ch, "user_id": uid, "name": h.socks[&id].user.name}).to_string());
+            for s in h.socks.values().filter(|s| s.user.id != uid) {
+                s.push(m.clone());
+            }
         }
         Some("voice_join") => {
             let Some(ch) = v.get("channel_id").and_then(Value::as_i64) else { return };
@@ -690,6 +766,118 @@ fn on_frame(a: &App, id: u64, text: &str) {
     h.bcast_voice(&touched);
 }
 
+fn db_files(db: &FsPath) -> [PathBuf; 3] {
+    let with = |suffix: &str| PathBuf::from(format!("{}{suffix}", db.display()));
+    [db.to_owned(), with("-wal"), with("-shm")]
+}
+
+fn backups(dir: &FsPath) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "db")).collect();
+    v.sort();
+    v
+}
+
+/// Some(true) for a sound database, Some(false) for a proven-corrupt one, None when it could
+/// not be checked at all (full disk, permissions): that must never count as corruption.
+fn sound(path: &FsPath) -> Option<bool> {
+    if path.metadata().is_ok_and(|m| m.len() == 0) {
+        return Some(false);
+    }
+    match Connection::open(path).and_then(|db| db.query_row("pragma quick_check", [], |r| r.get::<_, String>(0))) {
+        Ok(r) => Some(r == "ok"),
+        Err(rusqlite::Error::SqliteFailure(e, _)) if matches!(e.code, rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase) => Some(false),
+        Err(e) => {
+            tracing::error!("cannot check {}: {e}", path.display());
+            None
+        }
+    }
+}
+
+/// Opens the database; one that fails its integrity check is set aside (never deleted) and the
+/// newest good backup takes its place, so a bad disk block costs at most a day of chat.
+fn open_db(data: &FsPath) -> Connection {
+    let path = data.join("muhabbet.db");
+    if path.exists() && sound(&path) == Some(false) {
+        tracing::error!("database failed its integrity check, setting it aside");
+        let aside = data.join(format!("corrupt-{}", now_ms()));
+        std::fs::create_dir_all(&aside).expect("make room for the broken database");
+        for f in db_files(&path).iter().filter(|f| f.exists()) {
+            std::fs::rename(f, aside.join(f.file_name().unwrap())).expect("set the broken database aside");
+        }
+        match backups(&data.join("backups")).into_iter().rev().find(|b| sound(b) == Some(true)) {
+            Some(b) => {
+                tracing::error!("restoring {}", b.display());
+                let tmp = path.with_extension("restore");
+                std::fs::copy(b, &tmp).and_then(|_| std::fs::rename(&tmp, &path)).expect("restore backup");
+            }
+            None => tracing::error!("no usable backup, starting empty"),
+        }
+    }
+    Connection::open(path).expect("open database")
+}
+
+/// Hourly housekeeping: fold the write-ahead log into the main file, keep one consistent
+/// snapshot per day, and clear uploads that never made it into a message.
+fn maintain(a: &App) {
+    let dir = a.files.parent().unwrap().join("backups");
+    let _ = std::fs::create_dir_all(&dir);
+    let snapshot = dir.join(format!("muhabbet-{:06}.db", now_ms() / DAY_MS));
+    let stale: Vec<String> = {
+        let db = a.db.lock();
+        if let Err(e) = db.execute_batch("pragma wal_checkpoint(truncate);") {
+            tracing::warn!("checkpoint: {e}");
+        }
+        if !snapshot.exists() {
+            let tmp = snapshot.with_extension("tmp");
+            let _ = std::fs::remove_file(&tmp);
+            match db.execute("vacuum into ?1", [tmp.to_string_lossy()]).map_err(|e| e.to_string()).and_then(|_| std::fs::rename(&tmp, &snapshot).map_err(|e| e.to_string())) {
+                Ok(_) => tracing::info!("backup written: {}", snapshot.display()),
+                Err(e) => tracing::error!("backup failed: {e}"),
+            }
+        }
+        db.prepare("select id from files where message_id is null")
+            .and_then(|mut st| st.query_map([], |r| r.get(0))?.collect())
+            .unwrap_or_default()
+    };
+    let all = backups(&dir);
+    for old in all.iter().rev().skip(BACKUPS_KEPT) {
+        let _ = std::fs::remove_file(old);
+    }
+    let old = |p: &FsPath, age: Duration| p.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e > age));
+    for id in stale {
+        let p = a.files.join(&id);
+        if (!p.exists() || old(&p, Duration::from_secs(24 * 3600)))
+            && matches!(a.db.lock().execute("delete from files where id = ?1 and message_id is null", [&id]), Ok(1))
+        {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    for e in std::fs::read_dir(&a.files).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.extension().is_some_and(|x| x == "part") && old(&p, Duration::from_secs(3600)) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+async fn health(State(a): State<Arc<App>>) -> Res<&'static str> {
+    a.db.lock().query_row("select 1", [], |_| Ok(()))?;
+    Ok("ok")
+}
+
+async fn shutdown(a: Arc<App>) {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate()).unwrap();
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+    tracing::info!("shutting down");
+    for s in a.hub.lock().socks.values() {
+        s.kick.notify_one();
+    }
+}
+
 #[tokio::main(worker_threads = 2)]
 async fn main() {
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())).init();
@@ -697,7 +885,7 @@ async fn main() {
     let data = PathBuf::from(env("DATA_DIR"));
     let files = data.join("files");
     std::fs::create_dir_all(&files).unwrap();
-    let db = Connection::open(data.join("muhabbet.db")).unwrap();
+    let db = open_db(&data);
     let channels = init_db(&db).unwrap();
     let app = Arc::new(App {
         db: Mutex::new(db),
@@ -717,15 +905,39 @@ async fn main() {
         .route("/api/me/color", post(set_color))
         .route("/api/channels", get(list_channels))
         .route("/api/channels/{id}/messages", get(list_messages).post(post_message))
+        .route("/api/channels/{ch}/messages/{id}", delete(delete_message))
         .route("/api/files", upload_route)
         .route("/files/{id}/{name}", get(download))
         .route("/api/voice/{id}/token", post(voice_token))
         .route("/api/voice/{id}/music-token", post(music_token))
         .route("/ws", get(ws))
-        .with_state(app);
+        .route("/healthz", get(health))
+        .with_state(app.clone());
+    let keeper = app.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            tick.tick().await;
+            let a = keeper.clone();
+            let _ = tokio::task::spawn_blocking(move || maintain(&a)).await;
+        }
+    });
     let l = tokio::net::TcpListener::bind("0.0.0.0:7700").await.unwrap();
     tracing::info!("listening on {}", l.local_addr().unwrap());
-    axum::serve(l, router).await.unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let stopper = app.clone();
+    let serve = axum::serve(l, router).with_graceful_shutdown(async move {
+        shutdown(stopper).await;
+        let _ = stop_tx.send(());
+    });
+    tokio::select! {
+        r = serve => r.unwrap(),
+        _ = async { let _ = stop_rx.await; tokio::time::sleep(Duration::from_secs(5)).await } => tracing::warn!("connections still open after 5 s, closing anyway"),
+    }
+    let last = app.db.lock().execute_batch("pragma wal_checkpoint(truncate);");
+    if let Err(e) = last {
+        tracing::warn!("final checkpoint: {e}");
+    }
 }
 
 #[cfg(test)]
@@ -736,6 +948,47 @@ mod tests {
         for bad in ["1a2b3c", "#1a2b3", "#1a2b3g", "#1a2b3c0", ""] {
             assert!(!super::valid_color(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_broken_database_is_set_aside_and_the_backup_restored() {
+        let dir = std::env::temp_dir().join(format!("muhabbet-test-{}", super::now_ms()));
+        std::fs::create_dir_all(dir.join("backups")).unwrap();
+        let db = super::open_db(&dir);
+        super::init_db(&db).unwrap();
+        db.execute("insert into users (name, name_lc, pw, created_at) values ('a', 'a', 'x', 0)", []).unwrap();
+        db.execute("vacuum into ?1", [dir.join("backups/muhabbet-000001.db").to_string_lossy()]).unwrap();
+        drop(db);
+        for f in super::db_files(&dir.join("muhabbet.db")) {
+            let _ = std::fs::remove_file(f);
+        }
+        std::fs::write(dir.join("muhabbet.db"), vec![7u8; 8192]).unwrap();
+        let db = super::open_db(&dir);
+        let n: i64 = db.query_row("select count(*) from users", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+        assert!(std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("corrupt-")));
+        assert_eq!(super::sound(&dir.join("nowhere/x.db")), None, "an unreadable path is not proof of corruption");
+    }
+
+    #[test]
+    fn only_the_author_deletes_a_message_and_its_files() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        super::init_db(&db).unwrap();
+        db.execute_batch(
+            "insert into users (id, name, name_lc, pw, created_at) values (1, 'a', 'a', 'x', 0), (2, 'b', 'b', 'x', 0);
+             insert into messages (id, channel_id, user_id, text, created_at) values (5, 1, 1, 'hi', 0);
+             insert into files (id, name, size, mime, user_id, message_id) values ('f1', 'n', 1, 'm', 1, 5), ('f2', 'n', 1, 'm', 1, null);",
+        )
+        .unwrap();
+        let code = |r: super::Res<Vec<String>>| r.err().map(|e| e.0.as_u16());
+        assert_eq!(code(super::remove_message(&mut db, 1, 5, 2)), Some(403));
+        assert_eq!(code(super::remove_message(&mut db, 2, 5, 1)), Some(404));
+        assert_eq!(super::remove_message(&mut db, 1, 5, 1).ok(), Some(vec!["f1".to_string()]));
+        assert_eq!(code(super::remove_message(&mut db, 1, 5, 1)), Some(404));
+        let left: i64 = db.query_row("select count(*) from files", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 1);
+        db.execute(super::NEW_MSG_SQL, rusqlite::params![1, 1, "again", 0, None::<String>]).unwrap();
+        assert_eq!(db.last_insert_rowid(), 6, "a deleted id is never handed out again");
     }
 
     #[test]
