@@ -121,11 +121,13 @@ fn shell(s: &State, win: (f32, f32)) -> El {
     if let Some(t) = s.full.as_ref().and_then(|k| s.call.tiles.iter().find(|t| &t.key == k)) {
         return full(s, t, win);
     }
+    let stage = s.chat_hidden && !s.call.tiles.is_empty();
     let split = row().key("split").w_full().h(0.0).grow(1.0).min_h(0.0).gap(10.0).animate_layout()
-        .child(center(s))
+        .children((!stage).then(|| center(s)))
         .children((!s.call.tiles.is_empty()).then(|| wall(s)));
-    let content = col().key("content").w(0.0).grow(1.0).h_full().min_w(0.0).pr(8.0).child(toolbar(s)).child(split);
-    row().key("shell").w_full().h_full().pl(8.0).py(8.0).gap(8.0).child(sidebar(s)).child(content).transition(Transition::opacity())
+    // With the sidebar gone the toolbar starts under the window's traffic lights.
+    let content = col().key("content").w(0.0).grow(1.0).h_full().min_w(0.0).pr(8.0).child(el().w_full().pl(if stage { 68.0 } else { 0.0 }).child(toolbar(s))).child(split);
+    row().key("shell").w_full().h_full().pl(8.0).py(8.0).gap(8.0).animate_layout().children((!stage).then(|| sidebar(s))).child(content).transition(Transition::opacity())
 }
 
 fn member_of<'a>(s: &'a State, identity: &str) -> Option<&'a VoiceMember> {
@@ -255,6 +257,8 @@ fn toolbar(s: &State) -> El {
         (Some(_), _) => {
             let divider = || el().w(1.0).h(18.0).mx(3.0).fill(tint(0.1));
             Some(glass(row().key("call-keys").h(44.0).px(5.0).gap(2.0).center_y(), 22.0)
+                .children((!c.tiles.is_empty()).then(|| key_button("k-chat", if s.chat_hidden { "Show chat" } else { "Hide chat" }, &ic::CHAT, if s.chat_hidden { Key::Off } else { Key::On }).on_press(|s: &mut State| s.chat_hidden = !s.chat_hidden)))
+                .children((!c.tiles.is_empty()).then(divider))
                 .child(key_button("k-mic", if c.muted { "Unmute" } else { "Mute" }, if c.muted || c.deafened { &ic::MIC_OFF } else { &ic::MIC }, if c.muted || c.deafened { Key::Alert } else { Key::Off }).on_press(|s: &mut State| crate::toggle_mute(s)))
                 .child(key_button("k-deaf", if c.deafened { "Undeafen" } else { "Deafen" }, if c.deafened { &ic::DEAF } else { &ic::HEADPHONES }, if c.deafened { Key::Alert } else { Key::Off }).on_press(|s: &mut State| crate::toggle_deafen(s)))
                 .child(divider())
@@ -549,6 +553,7 @@ fn wall(s: &State) -> El {
         }
         None => {
             let cols = match tiles.len() {
+                2 if s.chat_hidden => 2,
                 0..=2 => 1,
                 3..=6 => 2,
                 _ => 3,

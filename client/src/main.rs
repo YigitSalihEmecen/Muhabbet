@@ -177,6 +177,7 @@ pub struct State {
     /// How far the picture-in-picture is being dragged from its corner.
     pub pip_drag: Option<[f32; 2]>,
     pub full_cams_hidden: bool,
+    pub chat_hidden: bool,
     pub ink: Vec<ink::Stroke>,
     pub ink_seq: u32,
     pub settings_tab: usize,
@@ -244,6 +245,7 @@ impl State {
             pip_corner: 3,
             pip_drag: None,
             full_cams_hidden: false,
+            chat_hidden: false,
             ink: vec![],
             ink_seq: 0,
             settings_tab: 0,
