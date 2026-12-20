@@ -311,18 +311,16 @@ mod camera {
                     .map_err(|_| "Camera access was denied (System Settings → Privacy & Security → Camera).")?;
                 let session = AVCaptureSession::new();
                 session.beginConfiguration();
-                if session.canSetSessionPreset(AVCaptureSessionPreset1280x720) {
-                    session.setSessionPreset(AVCaptureSessionPreset1280x720);
-                }
                 if !session.canAddInput(&input) {
                     return Err("Camera is busy".into());
                 }
                 session.addInput(&input);
                 let output = AVCaptureVideoDataOutput::new();
                 output.setAlwaysDiscardsLateVideoFrames(true);
-                let key = NSString::from_str("PixelFormatType");
-                let fmt = NSNumber::new_u32(u32::from_be_bytes(*b"420v"));
-                let settings = NSDictionary::<NSString, AnyObject>::from_slices(&[&*key], &[&*fmt as &AnyObject]);
+                // Size is pinned on the output too: the preset alone left recent cameras at 1080p.
+                let keys = [NSString::from_str("PixelFormatType"), NSString::from_str("Width"), NSString::from_str("Height")];
+                let vals = [NSNumber::new_u32(u32::from_be_bytes(*b"420v")), NSNumber::new_u32(1280), NSNumber::new_u32(720)];
+                let settings = NSDictionary::<NSString, AnyObject>::from_slices(&[&*keys[0], &*keys[1], &*keys[2]], &[&*vals[0] as &AnyObject, &*vals[1], &*vals[2]]);
                 output.setVideoSettings(Some(&settings));
                 let sink: Retained<Sink> = {
                     let this = Sink::alloc().set_ivars(Ivars { on });
@@ -334,6 +332,9 @@ mod camera {
                     return Err("Camera output unavailable".into());
                 }
                 session.addOutput(&output);
+                if session.canSetSessionPreset(AVCaptureSessionPreset1280x720) {
+                    session.setSessionPreset(AVCaptureSessionPreset1280x720);
+                }
                 session.commitConfiguration();
                 session.startRunning();
                 Ok(Camera { session, _sink: sink, _queue: queue })
