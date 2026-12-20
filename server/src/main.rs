@@ -73,6 +73,7 @@ struct Voice {
     video: bool,
     screen: bool,
     music: bool,
+    claude: bool,
 }
 
 struct Sock {
@@ -123,6 +124,10 @@ impl Hub {
             if x.music {
                 out.push(json!({"user_id": -s.user.id, "name": "music-bot", "color": "#1db954",
                     "muted": false, "deafened": false, "video": false, "screen": false, "bot": true}));
+            }
+            if x.claude {
+                out.push(json!({"user_id": -(s.user.id + 1_000_000), "name": format!("Claude · {}", s.user.name), "color": "#d4a27f",
+                    "muted": false, "deafened": false, "video": false, "screen": false, "bot": false, "claude": true}));
             }
         }
         out
@@ -610,7 +615,7 @@ async fn download(State(a): State<Arc<App>>, Path((id, _)): Path<(String, String
 struct Claims<'a> {
     iss: &'a str,
     sub: String,
-    name: &'a str,
+    name: String,
     nbf: u64,
     exp: u64,
     metadata: String,
@@ -627,19 +632,26 @@ struct Video {
     can_publish_data: bool,
 }
 
-fn lk_token(a: &App, u: &User, ch: i64, music: bool) -> Res<Json<Value>> {
+#[derive(Clone, Copy, PartialEq)]
+enum Seat {
+    You,
+    Music,
+    Claude,
+}
+
+fn lk_token(a: &App, u: &User, ch: i64, seat: Seat) -> Res<Json<Value>> {
     if !a.channels.iter().any(|c| c.id == ch && c.kind == "voice") {
         return Err(ApiErr::nf());
     }
     let now = now_ms() as u64 / 1000;
     let claims = Claims {
         iss: &a.lk_key,
-        sub: if music { format!("music-u{}", u.id) } else { format!("u{}", u.id) },
-        name: if music { "music-bot" } else { &u.name },
+        sub: match seat { Seat::You => format!("u{}", u.id), Seat::Music => format!("music-u{}", u.id), Seat::Claude => format!("claude-u{}", u.id) },
+        name: match seat { Seat::You => u.name.clone(), Seat::Music => "music-bot".into(), Seat::Claude => format!("Claude · {}", u.name) },
         nbf: now,
         exp: now + 12 * 3600,
-        metadata: if music { json!({"bot": true, "owner": u.id}) } else { json!({"color": u.color}) }.to_string(),
-        video: Video { room_join: true, room: format!("voice-{ch}"), can_publish: true, can_subscribe: !music, can_publish_data: true },
+        metadata: if seat == Seat::You { json!({"color": u.color}) } else { json!({"bot": true, "owner": u.id}) }.to_string(),
+        video: Video { room_join: true, room: format!("voice-{ch}"), can_publish: true, can_subscribe: seat == Seat::You, can_publish_data: true },
     };
     let token = jsonwebtoken::encode(
         &jsonwebtoken::Header::default(),
@@ -651,11 +663,15 @@ fn lk_token(a: &App, u: &User, ch: i64, music: bool) -> Res<Json<Value>> {
 }
 
 async fn voice_token(State(a): State<Arc<App>>, Auth(u): Auth, Path(ch): Path<i64>) -> Res<Json<Value>> {
-    lk_token(&a, &u, ch, false)
+    lk_token(&a, &u, ch, Seat::You)
 }
 
 async fn music_token(State(a): State<Arc<App>>, Auth(u): Auth, Path(ch): Path<i64>) -> Res<Json<Value>> {
-    lk_token(&a, &u, ch, true)
+    lk_token(&a, &u, ch, Seat::Music)
+}
+
+async fn claude_token(State(a): State<Arc<App>>, Auth(u): Auth, Path(ch): Path<i64>) -> Res<Json<Value>> {
+    lk_token(&a, &u, ch, Seat::Claude)
 }
 
 async fn ws(State(a): State<Arc<App>>, Query(q): Query<HashMap<String, String>>, up: WebSocketUpgrade) -> Response {
@@ -743,7 +759,7 @@ fn on_frame(a: &App, id: u64, text: &str) {
             h.seq += 1;
             let seq = h.seq;
             h.socks.get_mut(&id).unwrap().voice =
-                Some(Voice { ch, seq, muted: false, deafened: false, video: false, screen: false, music: false });
+                Some(Voice { ch, seq, muted: false, deafened: false, video: false, screen: false, music: false, claude: false });
             touched.push(ch);
         }
         Some("voice_leave") => {
@@ -758,6 +774,7 @@ fn on_frame(a: &App, id: u64, text: &str) {
                 x.video = flag("video", x.video);
                 x.screen = flag("screen", x.screen);
                 x.music = flag("music", x.music);
+                x.claude = flag("claude", x.claude);
                 touched.push(x.ch);
             }
         }
@@ -910,6 +927,7 @@ async fn main() {
         .route("/files/{id}/{name}", get(download))
         .route("/api/voice/{id}/token", post(voice_token))
         .route("/api/voice/{id}/music-token", post(music_token))
+        .route("/api/voice/{id}/claude-token", post(claude_token))
         .route("/ws", get(ws))
         .route("/healthz", get(health))
         .with_state(app.clone());
